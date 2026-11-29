@@ -1,0 +1,766 @@
+import { BalticGeography } from './balticGeography';
+import { WindEngine } from './windEngine';
+import { SeaStateSummary, SurfaceSample, Vec3, WaveComponent } from './types';
+import { clamp, mulberry32, normalizeAngleDeg, smoothstep } from './noise';
+import { PLANET_RADIUS, dot3, getTangentFrame, normalize3 } from './planetMath';
+
+const G = 9.81;
+const TWO_PI = Math.PI * 2;
+const DEG2RAD = Math.PI / 180;
+const RAD2DEG = 180 / Math.PI;
+const KNOTS_TO_MS = 0.514444;
+const METERS_PER_NM = 1852.0;
+
+/**
+ * 48 Fixed-Azimuth Directional JONSWAP Spectral Bins (6 log-spaced frequency bands x 8 compass sectors).
+ * Because every wave slot keeps a FIXED compass direction and FIXED angular frequency,
+ * changing wind direction or switching Calm <-> Storm NEVER rotates wave crests in a circle!
+ * Instead, wave energy physically grows in the new wind-aligned compass bins while old bins
+ * decay slowly as crossing residual swell — true spectral directional relaxation!
+ */
+export const FREQ_BANDS = 6;
+export const DIR_SECTORS = 8;
+export const WAVE_COUNT = FREQ_BANDS * DIR_SECTORS; // 48
+export const MAX_IMPULSES = 8;
+
+export interface SphericalWaveImpulse {
+  dir: Vec3;
+  startTime: number;
+  strength: number;
+  active: boolean;
+}
+
+interface SpectralBin {
+  bandIdx: number;
+  sectorIdx: number;
+  omega: number;          // Fixed angular frequency (rad/s)
+  omegaLo: number;        // Band lower edge for exact quadrature
+  omegaHi: number;        // Band upper edge for exact quadrature
+  dOmega: number;         // Frequency band width (rad/s)
+  azimuthToRad: number;   // Fixed compass propagation direction (0 = North, pi/2 = East)
+  energyJitter: number;   // Subtle organic irregularity
+  phaseInit: number;
+  kind: 0 | 1;            // 1 = long-period swell bands (0..1), 0 = wind-sea bands (2..5)
+}
+
+export class OceanWaveEngine {
+  private geography: BalticGeography;
+  private windEngine: WindEngine;
+  private bins: SpectralBin[] = [];
+
+  public readonly components: WaveComponent[] = [];
+  private binEnergy: Float64Array = new Float64Array(WAVE_COUNT);
+  private localFocusPhases: Float64Array = new Float64Array(WAVE_COUNT);
+
+  public readonly impulses: SphericalWaveImpulse[] = [];
+  private nextImpulseIdx = 0;
+
+  /**
+   * GPU-ready wave buffers (WAVE_COUNT * 4 floats each):
+   *   gpuWaveDataA[i] = [dir3X, dir3Y, dir3Z, k]
+   *   gpuWaveDataB[i] = [amplitude, steepness Q, focusPhaseRad, omega]
+   */
+  public readonly gpuWaveDataA = new Float32Array(WAVE_COUNT * 4);
+  public readonly gpuWaveDataB = new Float32Array(WAVE_COUNT * 4);
+
+  /** GPU impulse buffers: dir (XYZ + strength) & meta (age) */
+  public readonly gpuImpulseA = new Float32Array(MAX_IMPULSES * 4);
+  public readonly gpuImpulseB = new Float32Array(MAX_IMPULSES * 4);
+
+  // Active focus point on the unit sphere (tracks camera/vessel smoothly)
+  public focusDir: Vec3 = { x: 0, y: 0.45, z: 0.89 };
+
+  // Smooth local sea-state tracking
+  private effWindMs = 9.0;
+  private effWindToRad = ((245 + 180) % 360) * DEG2RAD;
+  private effFetchM = 85000;
+  private effDepthM = 55;
+  private waveScale = 1.0;
+  private lastSimTimeSec = 0;
+
+  public summary: SeaStateSummary;
+  private readonly specBins = 48;
+  private readonly specFreqHz: Float32Array;
+  private readonly specDensity: Float32Array;
+
+  constructor(geography: BalticGeography, windEngine: WindEngine) {
+    this.geography = geography;
+    this.windEngine = windEngine;
+    this.specFreqHz = new Float32Array(this.specBins);
+    this.specDensity = new Float32Array(this.specBins);
+
+    this.initFixedSpectralBins();
+
+    for (let i = 0; i < WAVE_COUNT; i++) {
+      const bin = this.bins[i];
+      this.components.push({
+        dir3D: { x: 1, y: 0, z: 0 },
+        k: (bin.omega * bin.omega) / G,
+        omega: bin.omega,
+        amplitude: 0.01,
+        steepness: 0.25,
+        phase: bin.phaseInit,
+        kind: bin.kind,
+      });
+      this.localFocusPhases[i] = bin.phaseInit;
+    }
+
+    for (let i = 0; i < MAX_IMPULSES; i++) {
+      this.impulses.push({
+        dir: { x: 0, y: 1, z: 0 },
+        startTime: -999,
+        strength: 0,
+        active: false,
+      });
+    }
+
+    this.summary = {
+      significantWaveHeightM: 1.1,
+      peakPeriodS: 4.8,
+      peakWavelengthM: 36,
+      fetchNm: 35,
+      dominantWaveFromDeg: 245,
+      swellFromDeg: 225,
+      swellHeightM: 0.35,
+      spectrumFreqHz: this.specFreqHz,
+      spectrumDensity: this.specDensity,
+    };
+
+    this.updateComponentsFromEnergies(1.0);
+  }
+
+  /**
+   * Initialize 6 log-spaced frequency bands (period 11.4s storm swell -> 2.5s wind chop)
+   * x 8 staggered fixed compass azimuths = 48 permanently anchored directional bins.
+   */
+  private initFixedSpectralBins(): void {
+    const rng = mulberry32(20260521);
+    const omegaMin = 0.55; // ~11.4s period, ~203m storm swell wavelength
+    const omegaMax = 2.48; // ~2.53s period, ~10m wind chop wavelength
+    const bandEdges: number[] = [];
+    for (let b = 0; b <= FREQ_BANDS; b++) {
+      const t = b / FREQ_BANDS;
+      bandEdges.push(omegaMin * Math.pow(omegaMax / omegaMin, t));
+    }
+
+    for (let b = 0; b < FREQ_BANDS; b++) {
+      const wCenter = Math.sqrt(bandEdges[b] * bandEdges[b + 1]);
+      const dOmega = bandEdges[b + 1] - bandEdges[b];
+      // Stagger each frequency band's 8 azimuths by golden/harmonic offset so 48 directions cover the circle organically
+      const bandAzOffset = (b * 0.37) * (TWO_PI / DIR_SECTORS);
+
+      for (let s = 0; s < DIR_SECTORS; s++) {
+        const baseAz = (s / DIR_SECTORS) * TWO_PI + bandAzOffset;
+        const azJitter = (rng() - 0.5) * (10.0 * DEG2RAD);
+        const omegaJitter = 0.96 + rng() * 0.08;
+        this.bins.push({
+          bandIdx: b,
+          sectorIdx: s,
+          omega: wCenter * omegaJitter,
+          omegaLo: bandEdges[b],
+          omegaHi: bandEdges[b + 1],
+          dOmega,
+          azimuthToRad: ((baseAz + azJitter) % TWO_PI + TWO_PI) % TWO_PI,
+          energyJitter: 0.86 + rng() * 0.28,
+          phaseInit: rng() * TWO_PI,
+          kind: b <= 1 ? 1 : 0,
+        });
+      }
+    }
+  }
+
+  public getChopDirectionRad(): number {
+    return this.effWindToRad;
+  }
+
+  public addImpulse(dir: Vec3, simTimeSec: number, strength = 1.0): void {
+    const imp = this.impulses[this.nextImpulseIdx];
+    this.nextImpulseIdx = (this.nextImpulseIdx + 1) % MAX_IMPULSES;
+    imp.dir = normalize3(dir);
+    imp.startTime = simTimeSec;
+    imp.strength = clamp(strength, 0.2, 2.2);
+    imp.active = true;
+  }
+
+  /**
+   * Shift wind +75° while boosting residual energy in the current swell bands so crossing seas are immediately vivid.
+   */
+  public triggerCrossSeaShift(currentWindFromDeg: number): number {
+    for (let i = 0; i < WAVE_COUNT; i++) {
+      if (this.bins[i].bandIdx <= 2) {
+        this.binEnergy[i] = Math.max(this.binEnergy[i], this.binEnergy[i] * 1.15);
+      }
+    }
+    return normalizeAngleDeg(currentWindFromDeg + 75);
+  }
+
+  private jonswapDensity(omega: number, omegaP: number, alpha: number, gamma = 3.3): number {
+    if (omega <= 0.05) return 0;
+    const sigma = omega <= omegaP ? 0.07 : 0.09;
+    const r = Math.exp(-Math.pow((omega - omegaP) / (sigma * omegaP), 2) * 0.5);
+    const pm =
+      ((alpha * G * G) / Math.pow(omega, 5)) * Math.exp(-1.25 * Math.pow(omegaP / omega, 4));
+    return pm * Math.pow(gamma, r);
+  }
+
+  private solveWavenumber(omega: number, depth: number): number {
+    const kDeep = (omega * omega) / G;
+    const d = Math.max(1.5, depth);
+    if (kDeep * d > 5.0) return kDeep;
+    let k = kDeep / Math.pow(Math.tanh(Math.pow(kDeep * d, 0.75)), 2 / 3);
+    for (let iter = 0; iter < 3; iter++) {
+      const kd = k * d;
+      const th = Math.tanh(kd);
+      const sech2 = 1 - th * th;
+      const f = G * k * th - omega * omega;
+      const df = G * (th + kd * sech2);
+      k = Math.max(0.002, k - f / (df + 1e-6));
+    }
+    return k;
+  }
+
+  /**
+   * Compute target 2D directional JONSWAP energy for every fixed (frequency, compass-azimuth) bin.
+   */
+  private computeTargetBinEnergies(
+    U10: number,
+    windToRad: number,
+    fetchM: number,
+    depthM: number
+  ): { targets: Float64Array; omegaP: number; alpha: number; gamma: number; stormBoost: number } {
+    const clampedU = Math.max(0.35, U10);
+    const clampedFetch = clamp(fetchM, 2500, 280000);
+    const fetchNorm = smoothstep(4000, 180000, clampedFetch);
+    const fTilde = Math.min((G * clampedFetch) / (Math.max(clampedU, 1.4) * Math.max(clampedU, 1.4)), 22000);
+    const alpha = clamp(0.076 * Math.pow(fTilde, -0.22), 0.0081, 0.029);
+
+    // Peak frequency shifts downward in strong storm winds -> naturally lights up the long-period swell bands!
+    const rawOmegaP = 20.5 * Math.pow((G * G) / (Math.max(clampedU, 1.8) * clampedFetch), 1 / 3);
+    const pmFloor = (0.85 * G) / Math.max(clampedU, 1.8);
+    const omegaP = clamp(Math.max(pmFloor, rawOmegaP), 0.56, 2.38);
+    const gamma = 3.55 - 0.55 * fetchNorm;
+
+    const stormBoost = 1.0 + 0.24 * smoothstep(11.5, 25.0, clampedU);
+    const calmDamp = smoothstep(0.5, 2.8, clampedU);
+    const energyGain = (0.04 + 0.96 * calmDamp) * (0.04 + 0.96 * calmDamp) * stormBoost * stormBoost;
+
+    // Subtle background open-basin swell (aligned ~22° off wind) so open Baltic always has gentle breathing
+    const swellPresence = smoothstep(5000, 55000, clampedFetch) * smoothstep(4.0, 20.0, depthM);
+    const swellToRad = windToRad - 22 * DEG2RAD;
+    const swellU = Math.max(2.0, clampedU * 0.58);
+    const omegaPS = clamp((0.76 * G) / Math.max(swellU, 3.8), 0.54, 1.25);
+
+    const targets = new Float64Array(WAVE_COUNT);
+
+    // Normalize directional spreading independently per frequency band with 5-point quadrature
+    // so narrow gamma=3.3 JONSWAP spectral peaks are NEVER missed between discrete band centers!
+    for (let b = 0; b < FREQ_BANDS; b++) {
+      const firstIdx = b * DIR_SECTORS;
+      const wLo = this.bins[firstIdx].omegaLo;
+      const wHi = this.bins[firstIdx].omegaHi;
+      const subD = (wHi - wLo) / 5.0;
+
+      // Narrower directional spread near peak/swell, broader spread for short chop
+      const spreadExp = b <= 1 ? 3.2 : b <= 3 ? 2.2 : 1.5;
+
+      let sumW = 0;
+      let sumSwellW = 0;
+      const wDirWeights = new Float64Array(DIR_SECTORS);
+      const sDirWeights = new Float64Array(DIR_SECTORS);
+
+      for (let s = 0; s < DIR_SECTORS; s++) {
+        const bin = this.bins[firstIdx + s];
+        const cosW = Math.cos(bin.azimuthToRad - windToRad);
+        const dW = cosW > 0 ? Math.pow(cosW, spreadExp) : 0.0;
+        wDirWeights[s] = dW;
+        sumW += dW;
+
+        const cosS = Math.cos(bin.azimuthToRad - swellToRad);
+        const dS = cosS > 0 ? Math.pow(cosS, 4.0) : 0.0;
+        sDirWeights[s] = dS;
+        sumSwellW += dS;
+      }
+
+      let intWind = 0;
+      let intSwell = 0;
+      for (let q = 0; q < 5; q++) {
+        const wq = wLo + (q + 0.5) * subD;
+        intWind += this.jonswapDensity(wq, omegaP, alpha, gamma) * subD;
+        intSwell += this.jonswapDensity(wq, omegaPS, 0.011, 2.2) * subD;
+      }
+      const sWindBand = intWind * energyGain;
+      const sSwellBand = intSwell * 0.24 * swellPresence * calmDamp;
+
+      for (let s = 0; s < DIR_SECTORS; s++) {
+        const idx = firstIdx + s;
+        const bin = this.bins[idx];
+        const eWind = sumW > 1e-5 ? sWindBand * (wDirWeights[s] / sumW) : 0;
+        const eSwell = sumSwellW > 1e-5 ? sSwellBand * (sDirWeights[s] / sumSwellW) : 0;
+        targets[idx] = (eWind + eSwell) * bin.energyJitter;
+      }
+    }
+
+    return { targets, omegaP, alpha, gamma, stormBoost };
+  }
+
+  public snapToState(dir: Vec3, windSpeedKnots: number, windFromDeg: number): void {
+    this.focusDir = normalize3(dir);
+    const localWind = this.windEngine.sampleWindAtDir(this.focusDir, 10.0, this.lastSimTimeSec);
+    const useSpeedMs = this.windEngine.localizedWeather
+      ? Math.max(0.35, localWind.speedMs / Math.max(0.55, localWind.gustFactor))
+      : Math.max(0.35, windSpeedKnots * KNOTS_TO_MS * this.windEngine.computeLeeFactor(this.focusDir, windFromDeg * DEG2RAD));
+    const fromRad = this.windEngine.localizedWeather
+      ? localWind.fromDeg * DEG2RAD
+      : normalizeAngleDeg(windFromDeg) * DEG2RAD;
+    const toRad = fromRad + Math.PI;
+
+    const geo = this.geography.sampleDir(this.focusDir);
+    const fetchM = this.geography.computeUpwindFetch(this.focusDir, fromRad);
+
+    this.effWindMs = useSpeedMs;
+    this.effWindToRad = toRad;
+    this.effFetchM = fetchM;
+    this.effDepthM = Math.max(3.5, geo.depth);
+
+    const { targets, omegaP, alpha, gamma, stormBoost } = this.computeTargetBinEnergies(
+      this.effWindMs,
+      this.effWindToRad,
+      this.effFetchM,
+      this.effDepthM
+    );
+    for (let i = 0; i < WAVE_COUNT; i++) {
+      this.binEnergy[i] = targets[i];
+    }
+
+    this.updateSpectrumChart(omegaP, alpha, gamma, stormBoost, this.waveScale);
+    this.updateComponentsFromEnergies(this.waveScale);
+    this.packGpuBuffers(this.lastSimTimeSec);
+  }
+
+  public step(dt: number, newFocusDir: Vec3, simTimeSec: number, waveScale: number): void {
+    const clampedDt = Math.min(dt, 0.08);
+    this.lastSimTimeSec = simTimeSec;
+    this.waveScale = waveScale;
+
+    const prevFocus = this.focusDir;
+    const nextFocus = normalize3(newFocusDir);
+    const dFocus: Vec3 = {
+      x: nextFocus.x - prevFocus.x,
+      y: nextFocus.y - prevFocus.y,
+      z: nextFocus.z - prevFocus.z,
+    };
+    this.focusDir = nextFocus;
+
+    // Sample the true local regional wind (which varies across cyclones, cold fronts & calm highs!)
+    const regionalWind = this.windEngine.sampleWindAtDir(nextFocus, 10.0, simTimeSec);
+    const synopticFromRad = regionalWind.fromDeg * DEG2RAD;
+    const synopticToRad = synopticFromRad + Math.PI;
+    const geo = this.geography.sampleDir(nextFocus);
+    const targetFetchM = this.geography.computeUpwindFetch(nextFocus, synopticFromRad);
+    const targetWindMs = Math.max(0.3, regionalWind.speedMs / Math.max(0.55, regionalWind.gustFactor));
+
+    const envAlpha = 1 - Math.exp(-clampedDt / 3.2);
+    this.effWindMs += (targetWindMs - this.effWindMs) * envAlpha;
+    this.effFetchM += (targetFetchM - this.effFetchM) * envAlpha;
+    this.effDepthM += (Math.max(3.5, geo.depth) - this.effDepthM) * envAlpha;
+    this.effWindToRad = synopticToRad;
+
+    const { targets, omegaP, alpha, gamma, stormBoost } = this.computeTargetBinEnergies(
+      this.effWindMs,
+      synopticToRad,
+      this.effFetchM,
+      this.effDepthM
+    );
+
+    // Physical Spectral Directional Energy Relaxation:
+    // Each FIXED-direction bin grows or decays independently -> ZERO circular spinning EVER!
+    for (let i = 0; i < WAVE_COUNT; i++) {
+      const bin = this.bins[i];
+      const curE = this.binEnergy[i];
+      const tgtE = targets[i];
+      const isGrowing = tgtE > curE;
+
+      // High-frequency chop responds in ~3.5s; long storm swells grow in ~11-16s and decay slowly over ~28-45s!
+      const tauGrow = clamp(10.5 / Math.pow(bin.omega, 1.25), 2.8, 16.0);
+      const tauDecay = clamp(24.0 / Math.pow(bin.omega, 1.20), 7.5, 44.0);
+      const tau = isGrowing ? tauGrow : tauDecay;
+      const a = 1 - Math.exp(-clampedDt / tau);
+      this.binEnergy[i] = curE + (tgtE - curE) * a;
+    }
+
+    this.updateSpectrumChart(omegaP, alpha, gamma, stormBoost, waveScale);
+    this.updateComponentsFromEnergies(waveScale);
+
+    // Advance phases strictly by (-omega * dt) + incremental focusDir shift (zero jitter, zero spinning!)
+    const focusMoved = Math.hypot(dFocus.x, dFocus.y, dFocus.z) > 1e-8;
+    for (let i = 0; i < WAVE_COUNT; i++) {
+      const c = this.components[i];
+      let ph = this.localFocusPhases[i] - c.omega * clampedDt;
+      if (focusMoved) {
+        ph += c.k * PLANET_RADIUS * dot3(c.dir3D, dFocus);
+      }
+      ph = ph % TWO_PI;
+      if (ph < 0) ph += TWO_PI;
+      this.localFocusPhases[i] = ph;
+      c.phase = ph;
+    }
+
+    this.packGpuBuffers(simTimeSec);
+  }
+
+  private updateSpectrumChart(
+    omegaP: number,
+    alpha: number,
+    gamma: number,
+    stormBoost: number,
+    waveScale: number
+  ): void {
+    const calmDamp = smoothstep(0.5, 2.8, this.effWindMs);
+    const scale2 = waveScale * waveScale * (0.04 + 0.96 * calmDamp) * (0.04 + 0.96 * calmDamp);
+    for (let b = 0; b < this.specBins; b++) {
+      const fHz = 0.04 + (b / (this.specBins - 1)) * 0.61;
+      const w = TWO_PI * fHz;
+      this.specFreqHz[b] = fHz;
+      const sWind = this.jonswapDensity(w, omegaP, alpha, gamma) * stormBoost * stormBoost;
+      this.specDensity[b] = sWind * TWO_PI * scale2;
+    }
+  }
+
+  private updateComponentsFromEnergies(waveScale: number): void {
+    const depthM = Math.max(3.5, this.effDepthM);
+    const frame = getTangentFrame(this.focusDir);
+    const shallowSteepBoost = 1.0 + 0.28 * smoothstep(26, 7, depthM) * smoothstep(1.5, 5.0, depthM);
+
+    let m0Total = 0;
+    let m0Swell = 0;
+    let peakEnergy = -1;
+    let peakOmega = 1.25;
+    let vecWindE = 0, vecWindN = 0;
+    let vecSwellE = 0, vecSwellN = 0;
+    let totalSteepnessSum = 0;
+
+    for (let i = 0; i < WAVE_COUNT; i++) {
+      const bin = this.bins[i];
+      const comp = this.components[i];
+      const E = Math.max(0, this.binEnergy[i]);
+
+      m0Total += E;
+      if (bin.kind === 1) m0Swell += E;
+
+      // Amplitude calibrated so Beaufort 10 storm reaches realistic 6-7.5m Hs while Calm stays < 0.15m
+      const amp = Math.sqrt(2.0 * E) * 0.96 * waveScale;
+      const k = this.solveWavenumber(bin.omega, depthM);
+
+      // Fixed compass azimuth projected onto local planet tangent frame (NEVER rotates with wind!)
+      const dE = Math.sin(bin.azimuthToRad);
+      const dN = Math.cos(bin.azimuthToRad);
+      comp.dir3D = normalize3({
+        x: frame.east.x * dE + frame.north.x * dN,
+        y: frame.east.y * dE + frame.north.y * dN,
+        z: frame.east.z * dE + frame.north.z * dN,
+      });
+      comp.k = k;
+      comp.omega = bin.omega;
+      comp.amplitude = amp;
+      comp.kind = bin.kind;
+
+      const baseQ = (bin.kind === 0 ? 0.68 : 0.44) * shallowSteepBoost;
+      comp.steepness = baseQ;
+      totalSteepnessSum += k * amp * baseQ;
+
+      if (bin.kind === 0) {
+        vecWindE += E * dE;
+        vecWindN += E * dN;
+      } else {
+        vecSwellE += E * dE;
+        vecSwellN += E * dN;
+      }
+      if (E > peakEnergy) {
+        peakEnergy = E;
+        peakOmega = bin.omega;
+      }
+    }
+
+    const maxSafeBudget = 0.84;
+    if (totalSteepnessSum > maxSafeBudget) {
+      const scaleQ = maxSafeBudget / totalSteepnessSum;
+      for (let i = 0; i < WAVE_COUNT; i++) this.components[i].steepness *= scaleQ;
+    }
+
+    const ampFactor = 0.96 * waveScale;
+    const hs = 4.0 * Math.sqrt(Math.max(0, m0Total * ampFactor * ampFactor));
+    const hsSwell = 4.0 * Math.sqrt(Math.max(0, m0Swell * ampFactor * ampFactor));
+    const tp = TWO_PI / Math.max(0.45, peakOmega);
+    const kp = this.solveWavenumber(peakOmega, depthM);
+
+    const domToRad =
+      Math.hypot(vecWindE, vecWindN) > 1e-6 ? Math.atan2(vecWindE, vecWindN) : this.effWindToRad;
+    const swellToRad =
+      Math.hypot(vecSwellE, vecSwellN) > 1e-6 ? Math.atan2(vecSwellE, vecSwellN) : domToRad;
+
+    this.summary = {
+      significantWaveHeightM: hs,
+      peakPeriodS: tp,
+      peakWavelengthM: TWO_PI / kp,
+      fetchNm: this.effFetchM / METERS_PER_NM,
+      dominantWaveFromDeg: normalizeAngleDeg(domToRad * RAD2DEG + 180),
+      swellFromDeg: normalizeAngleDeg(swellToRad * RAD2DEG + 180),
+      swellHeightM: hsSwell,
+      spectrumFreqHz: this.specFreqHz,
+      spectrumDensity: this.specDensity,
+    };
+  }
+
+  private packGpuBuffers(simTimeSec: number): void {
+    for (let i = 0; i < WAVE_COUNT; i++) {
+      const c = this.components[i];
+      const b = i * 4;
+      this.gpuWaveDataA[b + 0] = c.dir3D.x;
+      this.gpuWaveDataA[b + 1] = c.dir3D.y;
+      this.gpuWaveDataA[b + 2] = c.dir3D.z;
+      this.gpuWaveDataA[b + 3] = c.k;
+
+      this.gpuWaveDataB[b + 0] = c.amplitude;
+      this.gpuWaveDataB[b + 1] = c.steepness;
+      this.gpuWaveDataB[b + 2] = this.localFocusPhases[i];
+      this.gpuWaveDataB[b + 3] = c.omega;
+    }
+
+    for (let i = 0; i < MAX_IMPULSES; i++) {
+      const imp = this.impulses[i];
+      const age = simTimeSec - imp.startTime;
+      const b = i * 4;
+      if (imp.active && age >= 0 && age < 15.0) {
+        this.gpuImpulseA[b + 0] = imp.dir.x;
+        this.gpuImpulseA[b + 1] = imp.dir.y;
+        this.gpuImpulseA[b + 2] = imp.dir.z;
+        this.gpuImpulseA[b + 3] = imp.strength;
+        this.gpuImpulseB[b + 0] = age;
+      } else {
+        imp.active = false;
+        this.gpuImpulseA[b + 3] = 0;
+        this.gpuImpulseB[b + 0] = 999;
+      }
+    }
+  }
+
+  public sampleCurrentAtDir(dir: Vec3, simTimeSec: number): { vx: number; vz: number; vel3D: Vec3 } {
+    const u = normalize3(dir);
+    const geo = this.geography.sampleDir(u);
+    if (geo.isLand) return { vx: 0, vz: 0, vel3D: { x: 0, y: 0, z: 0 } };
+
+    const wind = this.windEngine.sampleWindAtDir(u, 10.0, simTimeSec);
+    const hemiSign = u.y >= 0 ? 1 : -1;
+    const ekmanAngle = wind.toRad + 25.0 * DEG2RAD * hemiSign;
+    const depthFade = smoothstep(1.0, 12.0, geo.depth);
+    const ekmanSpeed = wind.speedMs * 0.026 * depthFade;
+
+    const vx = geo.baseCurrentX + Math.sin(ekmanAngle) * ekmanSpeed;
+    const vz = geo.baseCurrentZ - Math.cos(ekmanAngle) * ekmanSpeed;
+    const frame = getTangentFrame(u);
+    return {
+      vx,
+      vz,
+      vel3D: {
+        x: frame.east.x * vx + frame.south.x * vz,
+        y: frame.east.y * vx + frame.south.y * vz,
+        z: frame.east.z * vx + frame.south.z * vz,
+      },
+    };
+  }
+
+  /**
+   * Exact 1:1 CPU evaluation of the spherical sea surface at unit direction `dir` on the mini-planet.
+   */
+  public sampleSurfaceAtDir(dir: Vec3, simTimeSec: number): SurfaceSample {
+    const u = normalize3(dir);
+    const geo = this.geography.sampleDir(u);
+    const depth = geo.depth;
+
+    const distFromFocus = Math.acos(clamp(dot3(u, this.focusDir), -1, 1));
+    let regionalScale = 1.0;
+    if (distFromFocus > 0.04) {
+      const localW = this.windEngine.sampleWindAtDir(u, 10.0, simTimeSec);
+      const ratio = clamp(localW.speedMs / Math.max(this.effWindMs, 1.5), 0.14, 2.2);
+      const blend = smoothstep(0.04, 0.20, distFromFocus);
+      regionalScale = 1.0 + (ratio - 1.0) * blend;
+    }
+    const shoreDamp = smoothstep(0.3, 18.0, depth) * regionalScale;
+
+    const duX = u.x - this.focusDir.x;
+    const duY = u.y - this.focusDir.y;
+    const duZ = u.z - this.focusDir.z;
+
+    let dispH = 0;
+    let dispTX = 0;
+    let dispTY = 0;
+    let dispTZ = 0;
+
+    let orbUp = 0;
+    let orbTX = 0;
+    let orbTY = 0;
+    let orbTZ = 0;
+
+    let slopeX = 0;
+    let slopeY = 0;
+    let slopeZ = 0;
+    let compression = 0;
+
+    const refractBlend = smoothstep(42.0, 3.0, depth) * 0.78;
+    let shoreNX = 0, shoreNY = 0, shoreNZ = 0;
+    if (refractBlend > 0.01) {
+      const { nE, nS } = this.geography.sampleCoastNormalLocal(u);
+      const frame = getTangentFrame(u);
+      shoreNX = frame.east.x * nE + frame.south.x * nS;
+      shoreNY = frame.east.y * nE + frame.south.y * nS;
+      shoreNZ = frame.east.z * nE + frame.south.z * nS;
+    }
+
+    for (let i = 0; i < WAVE_COUNT; i++) {
+      const b = i * 4;
+      const dx = this.gpuWaveDataA[b + 0];
+      const dy = this.gpuWaveDataA[b + 1];
+      const dz = this.gpuWaveDataA[b + 2];
+      const k = this.gpuWaveDataA[b + 3];
+
+      let amp = this.gpuWaveDataB[b + 0] * shoreDamp;
+      if (amp < 1e-5) continue;
+      const Q = this.gpuWaveDataB[b + 1];
+      const focusPhase = this.gpuWaveDataB[b + 2];
+      const omega = this.gpuWaveDataB[b + 3];
+
+      const dDotU = dx * u.x + dy * u.y + dz * u.z;
+      let tx = dx - dDotU * u.x;
+      let ty = dy - dDotU * u.y;
+      let tz = dz - dDotU * u.z;
+      const tLen = Math.hypot(tx, ty, tz);
+      if (tLen < 0.08) continue;
+      tx /= tLen;
+      ty /= tLen;
+      tz /= tLen;
+
+      if (refractBlend > 0.01) {
+        const alignShore = tx * shoreNX + ty * shoreNY + tz * shoreNZ;
+        amp *= 0.35 + 0.65 * smoothstep(-0.45, 0.35, alignShore);
+        tx = tx * (1 - refractBlend) + shoreNX * refractBlend;
+        ty = ty * (1 - refractBlend) + shoreNY * refractBlend;
+        tz = tz * (1 - refractBlend) + shoreNZ * refractBlend;
+        const rLen = Math.hypot(tx, ty, tz) + 1e-5;
+        tx /= rLen;
+        ty /= rLen;
+        tz /= rLen;
+      }
+
+      const theta = k * PLANET_RADIUS * (dx * duX + dy * duY + dz * duZ) + focusPhase;
+      const s = Math.sin(theta);
+      const c = Math.cos(theta);
+
+      const qa = Q * amp;
+      dispH += amp * c;
+      dispTX -= tx * qa * s;
+      dispTY -= ty * qa * s;
+      dispTZ -= tz * qa * s;
+
+      orbUp += amp * omega * s;
+      orbTX += tx * qa * omega * c;
+      orbTY += ty * qa * omega * c;
+      orbTZ += tz * qa * omega * c;
+
+      const kaS = k * amp * s;
+      slopeX += tx * kaS;
+      slopeY += ty * kaS;
+      slopeZ += tz * kaS;
+      compression += k * qa * c;
+    }
+
+    if (refractBlend > 0.02 && geo.coastSdf < 0 && geo.coastSdf > -120) {
+      const surfZone = smoothstep(-120, -22, geo.coastSdf) * smoothstep(0.4, 4.5, depth);
+      const surfAmp = clamp(this.summary.significantWaveHeightM * 0.24, 0.08, 0.95) * surfZone;
+      const kSurf = 0.26;
+      const omegaSurf = Math.sqrt(G * kSurf * Math.tanh(kSurf * Math.max(depth, 1.2)));
+      const surfPhase = kSurf * (-geo.coastSdf) + omegaSurf * simTimeSec;
+      const sS = Math.sin(surfPhase);
+      const cS = Math.cos(surfPhase);
+      dispH += surfAmp * cS;
+      orbUp -= surfAmp * omegaSurf * sS;
+      slopeX -= shoreNX * kSurf * surfAmp * sS;
+      slopeY -= shoreNY * kSurf * surfAmp * sS;
+      slopeZ -= shoreNZ * kSurf * surfAmp * sS;
+      compression += kSurf * surfAmp * 0.55 * cS;
+    }
+
+    for (let i = 0; i < MAX_IMPULSES; i++) {
+      const b = i * 4;
+      const str = this.gpuImpulseA[b + 3];
+      if (str <= 0.001) continue;
+      const ix = this.gpuImpulseA[b + 0];
+      const iy = this.gpuImpulseA[b + 1];
+      const iz = this.gpuImpulseA[b + 2];
+      const age = this.gpuImpulseB[b + 0];
+
+      const cosAng = clamp(u.x * ix + u.y * iy + u.z * iz, -1, 1);
+      const r = PLANET_RADIUS * Math.acos(cosAng);
+      const ringRadius = age * 6.5;
+      const bandWidth = 4.2 + age * 1.4;
+      const diff = r - ringRadius;
+      const env = Math.exp(-(diff * diff) / (bandWidth * bandWidth)) * Math.exp(-age * 0.28) / (1.0 + r * 0.045);
+      if (env < 0.002) continue;
+
+      const kRing = 0.72;
+      const ph = kRing * diff;
+      dispH += str * env * Math.cos(ph);
+      orbUp += str * env * kRing * 6.5 * Math.sin(ph);
+
+      let rx = u.x - cosAng * ix;
+      let ry = u.y - cosAng * iy;
+      let rz = u.z - cosAng * iz;
+      const rLen = Math.hypot(rx, ry, rz);
+      if (rLen > 1e-4) {
+        rx /= rLen;
+        ry /= rLen;
+        rz /= rLen;
+        const dhdr = str * env * (-kRing * Math.sin(ph) - (2 * diff / (bandWidth * bandWidth)) * Math.cos(ph));
+        slopeX -= rx * dhdr;
+        slopeY -= ry * dhdr;
+        slopeZ -= rz * dhdr;
+      }
+    }
+
+    const normal = normalize3({
+      x: u.x + slopeX,
+      y: u.y + slopeY,
+      z: u.z + slopeZ,
+    });
+
+    const R = PLANET_RADIUS + dispH;
+    const worldPos: Vec3 = {
+      x: u.x * R + dispTX,
+      y: u.y * R + dispTY,
+      z: u.z * R + dispTZ,
+    };
+
+    const orbitalVel: Vec3 = {
+      x: u.x * orbUp + orbTX,
+      y: u.y * orbUp + orbTY,
+      z: u.z * orbUp + orbTZ,
+    };
+
+    const jacobian = clamp(1.0 - compression, 0.08, 2.0);
+    const foam = clamp(smoothstep(0.84, 0.34, jacobian), 0, 1);
+    const cur = this.sampleCurrentAtDir(u, simTimeSec);
+
+    return {
+      height: dispH,
+      worldPos,
+      normal,
+      orbitalVel,
+      orbitalUp: orbUp,
+      jacobian,
+      foam,
+      depth,
+      currentX: cur.vx,
+      currentZ: cur.vz,
+      current3D: cur.vel3D,
+    };
+  }
+}

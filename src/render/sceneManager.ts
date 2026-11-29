@@ -1,0 +1,590 @@
+import * as THREE from 'three';
+import { SeaSimulation } from '../sim/seaSimulation';
+import { createSpaceSkySystem, SpaceSkySystem } from './skyShader';
+import { createOceanSystem, OceanSystem } from './oceanShader';
+import { createTerrainSystem, TerrainSystem } from './terrainShader';
+import { createAtmospherePostPass, AtmospherePostPass } from './atmosphereShell';
+import { createOverlaySystem, OverlayFlags, OverlaySystem } from './overlays';
+import { clamp } from '../sim/noise';
+import { PLANET_RADIUS, getTangentFrame, normalize3 } from '../sim/planetMath';
+import { Vec3 } from '../sim/types';
+
+export type CameraMode = 'orbit' | 'hull' | 'fly' | 'clouds' | 'stratosphere' | 'planet';
+export type InteractionTool = 'look' | 'splash' | 'drifter' | 'probe';
+
+export class SceneManager {
+  public readonly renderer: THREE.WebGLRenderer;
+  public readonly scene: THREE.Scene;
+  public readonly camera: THREE.PerspectiveCamera;
+
+  private readonly sim: SeaSimulation;
+  private readonly geoTexture: THREE.DataTexture;
+  private readonly weatherTexture: THREE.DataTexture;
+  private lastWeatherTexVersion = -1;
+  private readonly spaceSky: SpaceSkySystem;
+  private readonly ocean: OceanSystem;
+  private readonly terrain: TerrainSystem;
+  private readonly atmospherePass: AtmospherePostPass;
+  private readonly overlays: OverlaySystem;
+
+  // Offscreen HDR + Hardware DepthTexture render target for pixel-exact atmosphere/cloud occlusion
+  private sceneTarget: THREE.WebGLRenderTarget;
+  private depthTexture: THREE.DepthTexture;
+
+  private readonly sunLight: THREE.DirectionalLight;
+  private readonly hemiLight: THREE.HemisphereLight;
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly planetSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), PLANET_RADIUS);
+
+  public cameraMode: CameraMode = 'orbit';
+  public activeTool: InteractionTool = 'look';
+  public overlayFlags: OverlayFlags = {
+    showBuoy: true,
+    showTestHull: true,
+    showWindStreams: false,
+    showCurrentGrid: false,
+  };
+
+  public yawRad = (315 * Math.PI) / 180;
+  public pitchRad = 0.20;
+  public orbitDistance = 42.0;
+  public targetOrbitDistance = 42.0;
+
+  // True 3D Spherical Free-Flight state (pole-free parallel transport + 3D look-vector movement!)
+  private flyPos = new THREE.Vector3(0, 0, PLANET_RADIUS + 90);
+  private flyVel = new THREE.Vector3();
+  private flyQuat = new THREE.Quaternion();
+  private flyPrevUp = new THREE.Vector3(0, 1, 0);
+  private flySpeedMult = 1.0;
+
+  public planetOrbitLon = 0.0;
+  public planetOrbitLat = 0.46;
+  public planetOrbitDist = 6600.0;
+  public targetPlanetOrbitDist = 6600.0;
+
+  private cloudSpinRad = 0;
+
+  private isDragging = false;
+  private pointerMovedDist = 0;
+  private lastPointerX = 0;
+  private lastPointerY = 0;
+  private readonly keys = new Set<string>();
+
+  constructor(canvas: HTMLCanvasElement, sim: SeaSimulation) {
+    this.sim = sim;
+    this.flyPos.set(sim.focusDir.x, sim.focusDir.y, sim.focusDir.z).multiplyScalar(PLANET_RADIUS + 90);
+    this.flyPrevUp.set(sim.focusDir.x, sim.focusDir.y, sim.focusDir.z).normalize();
+
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: false, // DepthTexture post-pass resolves clean full-DPR image
+      powerPreference: 'high-performance',
+    });
+    const dpr = Math.min(window.devicePixelRatio, 2);
+    this.renderer.setPixelRatio(dpr);
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.02;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+    const bufW = Math.max(1, Math.floor(window.innerWidth * dpr));
+    const bufH = Math.max(1, Math.floor(window.innerHeight * dpr));
+    this.depthTexture = new THREE.DepthTexture(bufW, bufH, THREE.UnsignedIntType);
+    this.sceneTarget = new THREE.WebGLRenderTarget(bufW, bufH, {
+      type: THREE.HalfFloatType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: true,
+      depthTexture: this.depthTexture,
+    });
+
+    this.scene = new THREE.Scene();
+    this.camera = new THREE.PerspectiveCamera(56, window.innerWidth / window.innerHeight, 0.35, 36000);
+
+    const g = sim.geography;
+    const supportsFloatLinear = !!this.renderer.extensions.get('OES_texture_float_linear');
+    this.geoTexture = new THREE.DataTexture(
+      g.gpuData,
+      g.width,
+      g.height,
+      THREE.RGBAFormat,
+      THREE.FloatType
+    );
+    this.geoTexture.minFilter = supportsFloatLinear ? THREE.LinearFilter : THREE.NearestFilter;
+    this.geoTexture.magFilter = supportsFloatLinear ? THREE.LinearFilter : THREE.NearestFilter;
+    this.geoTexture.wrapS = THREE.RepeatWrapping;
+    this.geoTexture.wrapT = THREE.ClampToEdgeWrapping;
+    this.geoTexture.flipY = false;
+    this.geoTexture.needsUpdate = true;
+
+    const p = sim.pressure;
+    this.weatherTexture = new THREE.DataTexture(
+      p.weatherData,
+      p.texWidth,
+      p.texHeight,
+      THREE.RGBAFormat,
+      THREE.UnsignedByteType
+    );
+    this.weatherTexture.minFilter = THREE.LinearFilter;
+    this.weatherTexture.magFilter = THREE.LinearFilter;
+    this.weatherTexture.wrapS = THREE.RepeatWrapping;
+    this.weatherTexture.wrapT = THREE.ClampToEdgeWrapping;
+    this.weatherTexture.flipY = false;
+    this.weatherTexture.needsUpdate = true;
+    this.lastWeatherTexVersion = p.weatherTexVersion;
+
+    this.sunLight = new THREE.DirectionalLight(0xfff4e0, 2.2);
+    this.hemiLight = new THREE.HemisphereLight(0x7ab4e8, 0x122634, 0.85);
+    this.scene.add(this.sunLight, this.hemiLight);
+
+    this.spaceSky = createSpaceSkySystem();
+    this.ocean = createOceanSystem(this.geoTexture, sim);
+    this.terrain = createTerrainSystem(this.geoTexture, sim);
+    this.overlays = createOverlaySystem(sim);
+    this.atmospherePass = createAtmospherePostPass();
+
+    this.scene.add(this.spaceSky.mesh);
+    this.scene.add(this.ocean.mesh);
+    this.scene.add(this.terrain.group);
+    this.scene.add(this.overlays.group);
+
+    this.bindEvents(canvas);
+  }
+
+  private raycastPlanetSurface(clientX: number, clientY: number): Vec3 | null {
+    const ndc = new THREE.Vector2(
+      (clientX / window.innerWidth) * 2 - 1,
+      -(clientY / window.innerHeight) * 2 + 1
+    );
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const hit = new THREE.Vector3();
+    const ok = this.raycaster.ray.intersectSphere(this.planetSphere, hit);
+    if (!ok) return null;
+    hit.normalize();
+    return { x: hit.x, y: hit.y, z: hit.z };
+  }
+
+  private handleWaterClick(clientX: number, clientY: number, shiftKey: boolean): void {
+    const hitDir = this.raycastPlanetSurface(clientX, clientY);
+    if (!hitDir) return;
+
+    const tool: InteractionTool = shiftKey ? 'splash' : this.activeTool;
+    if (tool === 'splash') {
+      this.sim.dropSplash(hitDir, 1.25);
+    } else if (tool === 'drifter') {
+      this.sim.dropDrifter(hitDir);
+    } else if (tool === 'probe') {
+      this.sim.placeProbe(hitDir);
+    }
+  }
+
+  private bindEvents(canvas: HTMLCanvasElement): void {
+    window.addEventListener('resize', () => {
+      const dpr = Math.min(window.devicePixelRatio, 2);
+      this.camera.aspect = window.innerWidth / window.innerHeight;
+      this.camera.updateProjectionMatrix();
+      this.renderer.setPixelRatio(dpr);
+      this.renderer.setSize(window.innerWidth, window.innerHeight);
+
+      const bufW = Math.max(1, Math.floor(window.innerWidth * dpr));
+      const bufH = Math.max(1, Math.floor(window.innerHeight * dpr));
+      this.sceneTarget.setSize(bufW, bufH);
+    });
+
+    canvas.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      this.isDragging = true;
+      this.pointerMovedDist = 0;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+      canvas.setPointerCapture(e.pointerId);
+    });
+
+    canvas.addEventListener('pointermove', (e) => {
+      if (!this.isDragging) return;
+      const dx = e.clientX - this.lastPointerX;
+      const dy = e.clientY - this.lastPointerY;
+      this.pointerMovedDist += Math.hypot(dx, dy);
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+
+      if (this.cameraMode === 'planet') {
+        this.planetOrbitLon -= dx * 0.0052;
+        this.planetOrbitLat = clamp(this.planetOrbitLat + dy * 0.0052, -1.48, 1.48);
+      } else if (this.cameraMode === 'fly' || this.cameraMode === 'clouds' || this.cameraMode === 'stratosphere') {
+        // Pole-free 3D free-flight look: yaw around local planet up, pitch around local camera right!
+        const localUp = this.flyPos.clone().normalize();
+        const qYaw = new THREE.Quaternion().setFromAxisAngle(localUp, -dx * 0.0038);
+        this.flyQuat.premultiply(qYaw);
+
+        const localRight = new THREE.Vector3(1, 0, 0).applyQuaternion(this.flyQuat).normalize();
+        const curFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.flyQuat).normalize();
+        const curPitchSin = curFwd.dot(localUp);
+        const pitchDelta = -dy * 0.0038;
+        // Clamp vertical look cleanly to [-82°, +82°] so horizon never flips upside-down
+        if ((curPitchSin < 0.985 || pitchDelta < 0) && (curPitchSin > -0.985 || pitchDelta > 0)) {
+          const qPitch = new THREE.Quaternion().setFromAxisAngle(localRight, pitchDelta);
+          this.flyQuat.premultiply(qPitch);
+        }
+        this.flyQuat.normalize();
+      } else {
+        this.yawRad += dx * 0.0045;
+        this.pitchRad = clamp(this.pitchRad + dy * 0.0042, 0.02, 1.42);
+      }
+    });
+
+    const endDrag = (e: PointerEvent) => {
+      const wasClick = this.isDragging && this.pointerMovedDist < 6;
+      this.isDragging = false;
+      if (canvas.hasPointerCapture(e.pointerId)) {
+        canvas.releasePointerCapture(e.pointerId);
+      }
+      if (wasClick && (this.activeTool !== 'look' || e.shiftKey)) {
+        this.handleWaterClick(e.clientX, e.clientY, e.shiftKey);
+      }
+    };
+    canvas.addEventListener('pointerup', endDrag);
+    canvas.addEventListener('pointercancel', endDrag);
+
+    canvas.addEventListener(
+      'wheel',
+      (e) => {
+        e.preventDefault();
+        const factor = Math.exp(e.deltaY * 0.0012);
+        if (this.cameraMode === 'planet') {
+          this.targetPlanetOrbitDist = clamp(this.targetPlanetOrbitDist * factor, PLANET_RADIUS + 420, 15500);
+        } else if (this.cameraMode === 'fly' || this.cameraMode === 'clouds' || this.cameraMode === 'stratosphere') {
+          // Scroll smoothly adjusts cruise throttle in Free Flight (0.25x wave-skim -> 6x orbital jet!)
+          this.flySpeedMult = clamp(this.flySpeedMult * Math.exp(-e.deltaY * 0.001), 0.25, 6.0);
+        } else {
+          this.targetOrbitDistance = clamp(this.targetOrbitDistance * factor, 8.0, 7500.0);
+        }
+      },
+      { passive: false }
+    );
+
+    window.addEventListener('keydown', (e) => {
+      if (e.target instanceof HTMLInputElement) return;
+      this.keys.add(e.code);
+      if (e.code === 'Space') {
+        e.preventDefault();
+        const f = getTangentFrame(this.sim.focusDir);
+        const sx = Math.sin(this.yawRad);
+        const cz = Math.cos(this.yawRad);
+        const splashDir = normalize3({
+          x: this.sim.focusDir.x + (f.east.x * sx + f.north.x * cz) * (14 / PLANET_RADIUS),
+          y: this.sim.focusDir.y + (f.east.y * sx + f.north.y * cz) * (14 / PLANET_RADIUS),
+          z: this.sim.focusDir.z + (f.east.z * sx + f.north.z * cz) * (14 / PLANET_RADIUS),
+        });
+        this.sim.dropSplash(splashDir, 1.3);
+      }
+    });
+    window.addEventListener('keyup', (e) => {
+      this.keys.delete(e.code);
+    });
+  }
+
+  private orientFlyCameraAt(dir: Vec3, altM: number, pitchDownRad: number): void {
+    const u = normalize3(dir);
+    const R = PLANET_RADIUS + altM;
+    this.flyPos.set(u.x * R, u.y * R, u.z * R);
+    this.flyVel.set(0, 0, 0);
+    this.flyPrevUp.set(u.x, u.y, u.z);
+
+    const frame = getTangentFrame(u);
+    const sh = Math.sin(this.yawRad);
+    const ch = Math.cos(this.yawRad);
+    const cp = Math.cos(pitchDownRad);
+    const sp = Math.sin(pitchDownRad);
+    const fwd = new THREE.Vector3(
+      (frame.east.x * sh + frame.north.x * ch) * cp - u.x * sp,
+      (frame.east.y * sh + frame.north.y * ch) * cp - u.y * sp,
+      (frame.east.z * sh + frame.north.z * ch) * cp - u.z * sp
+    ).normalize();
+
+    const up = new THREE.Vector3(u.x, u.y, u.z);
+    const m = new THREE.Matrix4().lookAt(new THREE.Vector3(0, 0, 0), fwd, up);
+    this.flyQuat.setFromRotationMatrix(m);
+  }
+
+  public syncAfterTeleport(): void {
+    const curAlt = clamp(this.getCameraAltitudeM(), 25, 600);
+    this.orientFlyCameraAt(this.sim.focusDir, curAlt, 0.14);
+    const ll = this.sim.getFocusLatLon();
+    this.planetOrbitLon = (ll.lon * Math.PI) / 180;
+    this.planetOrbitLat = (ll.lat * Math.PI) / 180;
+  }
+
+  public setCameraMode(mode: CameraMode): void {
+    this.cameraMode = mode;
+    if (mode === 'orbit') {
+      this.targetOrbitDistance = 42;
+      this.pitchRad = 0.20;
+    } else if (mode === 'hull') {
+      this.targetOrbitDistance = 26;
+      this.pitchRad = 0.22;
+    } else if (mode === 'fly') {
+      // Seamless handoff from exact current camera position & orientation (ZERO snap!)
+      this.flyPos.copy(this.camera.position);
+      this.flyQuat.copy(this.camera.quaternion);
+      this.flyPrevUp.copy(this.camera.position).normalize();
+      this.flyVel.set(0, 0, 0);
+    } else if (mode === 'clouds') {
+      this.orientFlyCameraAt(this.sim.focusDir, 285, 0.10);
+    } else if (mode === 'stratosphere') {
+      this.orientFlyCameraAt(this.sim.focusDir, 780, 0.42);
+    } else if (mode === 'planet') {
+      const ll = this.sim.getFocusLatLon();
+      this.planetOrbitLon = (ll.lon * Math.PI) / 180;
+      this.planetOrbitLat = clamp((ll.lat * Math.PI) / 180, -1.2, 1.2);
+      this.targetPlanetOrbitDist = 6600;
+    }
+  }
+
+  public setCameraYawDeg(deg: number): void {
+    this.yawRad = (deg * Math.PI) / 180;
+  }
+
+  public getCameraAltitudeM(): number {
+    return Math.max(0, this.camera.position.length() - PLANET_RADIUS);
+  }
+
+  public getCameraHeadingDeg(): number {
+    let deg = ((this.yawRad * 180) / Math.PI) % 360;
+    if (deg < 0) deg += 360;
+    return deg;
+  }
+
+  public render(dt: number): void {
+    const safeDt = Math.min(dt, 0.08);
+    const wind = this.sim.sampleWindAtDir(this.sim.focusDir, 10.0);
+
+    const timeBoost = 1.0 + clamp(this.sim.config.timeScale / 500, 0, 4.0);
+    const cloudAngVel = (0.0065 + wind.speedMs * 0.00075) * timeBoost;
+    this.cloudSpinRad = (this.cloudSpinRad + cloudAngVel * safeDt) % (Math.PI * 2);
+
+    let rudder = 0;
+    if (this.keys.has('KeyQ')) rudder -= 1;
+    if (this.keys.has('KeyE')) rudder += 1;
+    this.sim.testHull.state.rudderInput = rudder;
+
+    const isFlyMode =
+      this.cameraMode === 'fly' || this.cameraMode === 'clouds' || this.cameraMode === 'stratosphere';
+
+    if (isFlyMode) {
+      // Smooth true 3D Free Flight along camera look direction + local Up climb/dive!
+      const curUp = this.flyPos.clone().normalize();
+      const curAlt = Math.max(4, this.flyPos.length() - PLANET_RADIUS);
+      const baseSpeed = (24 + curAlt * 0.42) * this.flySpeedMult;
+
+      const camFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.flyQuat).normalize();
+      const camRight = new THREE.Vector3(1, 0, 0).applyQuaternion(this.flyQuat).normalize();
+
+      const desiredVel = new THREE.Vector3();
+      if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) desiredVel.add(camFwd);
+      if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) desiredVel.sub(camFwd);
+      if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) desiredVel.add(camRight);
+      if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) desiredVel.sub(camRight);
+      if (this.keys.has('KeyR') || this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) desiredVel.add(curUp);
+      if (this.keys.has('KeyF') || this.keys.has('ControlLeft')) desiredVel.sub(curUp);
+
+      if (desiredVel.lengthSq() > 0.001) {
+        desiredVel.normalize().multiplyScalar(baseSpeed);
+      }
+
+      // Smooth aerodynamic flight inertia
+      const velLerp = 1 - Math.exp(-safeDt * 6.5);
+      this.flyVel.lerp(desiredVel, velLerp);
+      this.flyPos.addScaledVector(this.flyVel, safeDt);
+
+      // Clamp gracefully between surface/terrain floor and orbital ceiling
+      const newUp = this.flyPos.clone().normalize();
+      const geo = this.sim.sampleGeographyAtDir({ x: newUp.x, y: newUp.y, z: newUp.z });
+      const minR = PLANET_RADIUS + (geo.isLand ? geo.elevation + 6.0 : 4.0);
+      const maxR = PLANET_RADIUS + 8500.0;
+      const rLen = this.flyPos.length();
+      if (rLen < minR) this.flyPos.copy(newUp).multiplyScalar(minR);
+      else if (rLen > maxR) this.flyPos.copy(newUp).multiplyScalar(maxR);
+
+      // Parallel-transport camera orientation along the sphere's curvature so horizon stays level with ZERO pole flip!
+      const transportQ = new THREE.Quaternion().setFromUnitVectors(this.flyPrevUp, newUp);
+      this.flyQuat.premultiply(transportQ).normalize();
+      this.flyPrevUp.copy(newUp);
+
+      // Gently re-level roll relative to local planet up (keeps flight crisp & horizon flat)
+      const fwdAfter = new THREE.Vector3(0, 0, -1).applyQuaternion(this.flyQuat).normalize();
+      if (Math.abs(fwdAfter.dot(newUp)) < 0.99) {
+        const levelM = new THREE.Matrix4().lookAt(new THREE.Vector3(0, 0, 0), fwdAfter, newUp);
+        const levelQ = new THREE.Quaternion().setFromRotationMatrix(levelM);
+        this.flyQuat.slerp(levelQ, Math.min(1, safeDt * 12.0));
+      }
+
+      this.sim.setFocusDir({ x: newUp.x, y: newUp.y, z: newUp.z });
+      this.camera.position.copy(this.flyPos);
+      this.camera.quaternion.copy(this.flyQuat);
+    } else {
+      // Orbit / Hull / Planet keyboard movement
+      if (this.keys.size > 0) {
+        const alt = Math.max(8, this.getCameraAltitudeM());
+        const moveSpeed = (28 + alt * 0.45) * safeDt;
+
+        if (this.keys.has('KeyR') || this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) {
+          if (this.cameraMode === 'orbit') this.targetOrbitDistance = clamp(this.targetOrbitDistance * (1 + 1.35 * safeDt), 8, 7500);
+          else if (this.cameraMode === 'planet') this.targetPlanetOrbitDist = clamp(this.targetPlanetOrbitDist * (1 + 1.1 * safeDt), PLANET_RADIUS + 420, 15500);
+        }
+        if (this.keys.has('KeyF') || this.keys.has('ControlLeft')) {
+          if (this.cameraMode === 'orbit') this.targetOrbitDistance = clamp(this.targetOrbitDistance / (1 + 1.35 * safeDt), 8, 7500);
+          else if (this.cameraMode === 'planet') this.targetPlanetOrbitDist = clamp(this.targetPlanetOrbitDist / (1 + 1.1 * safeDt), PLANET_RADIUS + 420, 15500);
+        }
+
+        if (this.cameraMode !== 'planet') {
+          const baseDir = this.sim.focusDir;
+          const frame = getTangentFrame(baseDir);
+          const sh = Math.sin(this.yawRad);
+          const ch = Math.cos(this.yawRad);
+          const fwd = { x: frame.east.x * sh + frame.north.x * ch, y: frame.east.y * sh + frame.north.y * ch, z: frame.east.z * sh + frame.north.z * ch };
+          const rgt = { x: frame.east.x * ch - frame.north.x * sh, y: frame.east.y * ch - frame.north.y * sh, z: frame.east.z * ch - frame.north.z * sh };
+
+          let mx = 0, my = 0, mz = 0;
+          if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) { mx += fwd.x; my += fwd.y; mz += fwd.z; }
+          if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) { mx -= fwd.x; my -= fwd.y; mz -= fwd.z; }
+          if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) { mx += rgt.x; my += rgt.y; mz += rgt.z; }
+          if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) { mx -= rgt.x; my -= rgt.y; mz -= rgt.z; }
+
+          const mLen = Math.hypot(mx, my, mz);
+          if (mLen > 0.01) {
+            const angStep = moveSpeed / PLANET_RADIUS;
+            this.sim.setFocusDir(normalize3({
+              x: baseDir.x + (mx / mLen) * angStep,
+              y: baseDir.y + (my / mLen) * angStep,
+              z: baseDir.z + (mz / mLen) * angStep,
+            }));
+          }
+        }
+      }
+
+      const damp = 1 - Math.exp(-safeDt * 6.0);
+      this.orbitDistance += (this.targetOrbitDistance - this.orbitDistance) * damp;
+      this.planetOrbitDist += (this.targetPlanetOrbitDist - this.planetOrbitDist) * damp;
+
+      if (this.cameraMode === 'planet') {
+        const cosLat = Math.cos(this.planetOrbitLat);
+        const u = normalize3({
+          x: cosLat * Math.sin(this.planetOrbitLon),
+          y: Math.sin(this.planetOrbitLat),
+          z: cosLat * Math.cos(this.planetOrbitLon),
+        });
+        this.camera.position.set(u.x * this.planetOrbitDist, u.y * this.planetOrbitDist, u.z * this.planetOrbitDist);
+        this.camera.up.set(0, 1, 0);
+        this.camera.lookAt(0, 0, 0);
+        this.sim.setFocusDir(u);
+      } else {
+        let anchorDir = this.sim.focusDir;
+        let anchorAlt = 1.2;
+        if (this.cameraMode === 'hull') {
+          const h = this.sim.getTestHullState();
+          anchorDir = h.dir;
+          anchorAlt = h.alt + 2.6;
+          this.sim.setFocusDir(h.dir);
+        }
+
+        const u = anchorDir;
+        const frame = getTangentFrame(u);
+        const R0 = PLANET_RADIUS + anchorAlt;
+        const tx = u.x * R0;
+        const ty = u.y * R0;
+        const tz = u.z * R0;
+
+        const sh = Math.sin(this.yawRad);
+        const ch = Math.cos(this.yawRad);
+        const cp = Math.cos(this.pitchRad);
+        const sp = Math.sin(this.pitchRad);
+        const fwdX = frame.east.x * sh + frame.north.x * ch;
+        const fwdY = frame.east.y * sh + frame.north.y * ch;
+        const fwdZ = frame.east.z * sh + frame.north.z * ch;
+
+        const dist = this.orbitDistance;
+        const cx = tx - fwdX * cp * dist + u.x * sp * dist;
+        const cy = ty - fwdY * cp * dist + u.y * sp * dist;
+        const cz = tz - fwdZ * cp * dist + u.z * sp * dist;
+
+        const cLen = Math.hypot(cx, cy, cz);
+        const minR = PLANET_RADIUS + 2.6;
+        const scale = cLen < minR ? minR / cLen : 1.0;
+
+        this.camera.position.set(cx * scale, cy * scale, cz * scale);
+        const camUp = normalize3({ x: cx, y: cy, z: cz });
+        this.camera.up.set(camUp.x, camUp.y, camUp.z);
+        this.camera.lookAt(tx, ty, tz);
+      }
+    }
+
+    const camAlt = this.getCameraAltitudeM();
+    const desiredNear = clamp(camAlt * 0.014, 0.35, 55.0);
+    const desiredFar = clamp(camAlt * 4.0 + 22000, 22000, 48000);
+    if (
+      Math.abs(this.camera.near - desiredNear) / this.camera.near > 0.08 ||
+      Math.abs(this.camera.far - desiredFar) / this.camera.far > 0.08
+    ) {
+      this.camera.near = desiredNear;
+      this.camera.far = desiredFar;
+      this.camera.updateProjectionMatrix();
+    }
+    this.camera.updateMatrixWorld();
+
+    const atmo = this.sim.getAtmosphere();
+    const useMoon = atmo.daylight < 0.08;
+    const keyDir = useMoon ? atmo.moonDir : atmo.sunDir;
+    this.sunLight.position.set(keyDir.x * 6000, keyDir.y * 6000, keyDir.z * 6000);
+    if (useMoon) {
+      this.sunLight.color.setRGB(0.65, 0.78, 1.0);
+      this.sunLight.intensity = 0.72;
+    } else {
+      this.sunLight.color.setRGB(
+        clamp(atmo.sunColor.x * 0.5, 0.2, 1),
+        clamp(atmo.sunColor.y * 0.5, 0.2, 1),
+        clamp(atmo.sunColor.z * 0.5, 0.2, 1)
+      );
+      this.sunLight.intensity = 1.8 * atmo.daylight + 0.45 * atmo.twilight;
+    }
+    this.hemiLight.color.setRGB(
+      clamp(atmo.ambientSkyColor.x, 0.05, 1),
+      clamp(atmo.ambientSkyColor.y, 0.07, 1),
+      clamp(atmo.ambientSkyColor.z, 0.12, 1)
+    );
+    this.hemiLight.groundColor.setRGB(
+      atmo.ambientGroundColor.x,
+      atmo.ambientGroundColor.y,
+      atmo.ambientGroundColor.z
+    );
+
+    const orbitExp = clamp(camAlt / 2600, 0, 1);
+    this.renderer.toneMappingExposure = 0.98 + (1.0 - atmo.daylight) * 0.28 * (1 - orbitExp);
+
+    if (this.sim.pressure.weatherTexVersion !== this.lastWeatherTexVersion) {
+      this.weatherTexture.needsUpdate = true;
+      this.lastWeatherTexVersion = this.sim.pressure.weatherTexVersion;
+    }
+
+    this.spaceSky.update(atmo);
+    this.ocean.update(this.sim, this.camera.position, this.weatherTexture, this.cloudSpinRad, safeDt);
+    this.terrain.update(this.sim, this.weatherTexture, this.cloudSpinRad);
+    this.overlays.update(this.sim, safeDt, this.overlayFlags, camAlt);
+
+    // Pass 1: Render space, planet terrain, spherical ocean, sailboat & buoys into HDR + DepthTexture
+    this.renderer.setRenderTarget(this.sceneTarget);
+    this.renderer.render(this.scene, this.camera);
+
+    // Pass 2: Composite exact depth-tested Rayleigh atmosphere + 3D volumetric clouds to screen!
+    this.atmospherePass.update(
+      this.sim,
+      this.camera,
+      this.sceneTarget.texture,
+      this.depthTexture,
+      this.weatherTexture,
+      this.cloudSpinRad
+    );
+    this.renderer.setRenderTarget(null);
+    this.renderer.render(this.atmospherePass.scene, this.atmospherePass.camera);
+  }
+}
