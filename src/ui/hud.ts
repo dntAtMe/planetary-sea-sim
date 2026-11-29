@@ -62,17 +62,20 @@ export class NauticalHud {
   }
 
   private buildDom(): void {
+    const presetShortNames: Record<string, string> = {
+      gdansk: 'Gdańsk',
+      nyc: 'New York',
+      sf: 'San Fran',
+      sydney: 'Sydney',
+      rio: 'Rio',
+      tokyo: 'Tokyo',
+      dubai: 'Dubai',
+      giza: 'Giza',
+      paris: 'Channel',
+      capetown: 'Cape Town',
+    };
     const presetButtons = BALTIC_PRESETS.map((p) => {
-      const short =
-        p.id === 'puck-shelter'
-          ? 'Puck Bay'
-          : p.id === 'gulf-of-finland'
-          ? 'Finland'
-          : p.id === 'gotland-deep'
-          ? 'Open Sea'
-          : p.id === 'antipode-ocean'
-          ? 'Far Ocean'
-          : p.name.split(' ')[0];
+      const short = presetShortNames[p.id] || p.name.split(' ')[0];
       return `<button class="chip-btn preset-loc-btn" data-preset="${p.id}" title="${p.subtitle}">${short}</button>`;
     }).join('');
 
@@ -82,8 +85,8 @@ export class NauticalHud {
         <div class="brand-badge">
           <div class="brand-dot"></div>
           <div>
-            <div class="brand-title">Baltic Sea Globe</div>
-            <div class="brand-sub" id="tele-coords">28.0°N · 0.0°E</div>
+            <div class="brand-title">Mini-Earth Sea Sim</div>
+            <div class="brand-sub" id="tele-coords">55.3°N · 19.4°E</div>
           </div>
         </div>
         <div class="telemetry-grid">
@@ -296,7 +299,7 @@ export class NauticalHud {
           <canvas id="baltic-chart-canvas"></canvas>
         </div>
         <div class="chart-footer">
-          <span id="chart-loc-label">Hel Peninsula & Gdańsk Bay</span>
+          <span id="chart-loc-label">Gdańsk & Hel (Baltic)</span>
           <span style="color: var(--accent-warm);">◐ Terminator</span>
         </div>
       </div>

@@ -468,17 +468,18 @@ export class BalticChartView {
       ctx.textBaseline = 'alphabetic';
     }
 
-    ctx.font = `700 ${Math.round(8.0 * dpr)}px Inter, sans-serif`;
+    // Iconic World City & Landmark Markers on the Miniature Earth Map
+    ctx.font = `700 ${Math.round(7.4 * dpr)}px Inter, sans-serif`;
     ctx.textAlign = 'center';
-    ctx.fillStyle = 'rgba(215, 238, 250, 0.78)';
-    ctx.fillText('BALTIC SEA', w * 0.50, h * 0.34);
-
     for (const preset of BALTIC_PRESETS) {
       const uv = dirToEquirectUV(latLonToDir(preset.lat, preset.lon));
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.48)';
+      ctx.fillStyle = '#fbbf24';
+      ctx.strokeStyle = 'rgba(8, 18, 30, 0.85)';
+      ctx.lineWidth = 1.0 * dpr;
       ctx.beginPath();
-      ctx.arc(uv.u * w, uv.v * h, 2.0 * dpr, 0, Math.PI * 2);
+      ctx.arc(uv.u * w, uv.v * h, 2.4 * dpr, 0, Math.PI * 2);
       ctx.fill();
+      ctx.stroke();
     }
 
     for (const pin of this.sim.probes) {

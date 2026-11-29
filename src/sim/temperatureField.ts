@@ -15,13 +15,11 @@ import {
 const DEG2RAD = Math.PI / 180;
 const TWO_PI = Math.PI * 2;
 
-// Matching Hero Baltic Basin projection bounds from balticGeography.ts
+// Real Earth Baltic Sea geographic bounding box
+const REAL_BALTIC_LON_MIN = 10.0;
+const REAL_BALTIC_LON_MAX = 30.5;
 const REAL_BALTIC_LAT_MIN = 53.3;
 const REAL_BALTIC_LAT_MAX = 66.2;
-const PLANET_BALTIC_LON_MIN = -46.0;
-const PLANET_BALTIC_LON_MAX = 46.0;
-const PLANET_BALTIC_LAT_MIN = -4.0;
-const PLANET_BALTIC_LAT_MAX = 60.0;
 
 export interface ThermalSample {
   /** Sea Surface Temperature in °C (typical range ~1..26°C) */
@@ -49,28 +47,18 @@ export interface ThermalSample {
 }
 
 /**
- * Computes effective climatological latitude (degrees) and smooth Baltic basin weight [0..1].
- * Maps the prominent miniature-planet Baltic Sea hero region smoothly to real Baltic latitudes
- * (53.3°N..66.2°N) while keeping the rest of the miniature globe on true planetary latitudes.
+ * Computes true Earth climatological latitude (degrees) and smooth Baltic Sea shelf weight [0..1].
  */
 function computeEffectiveClimateLat(latDeg: number, lonDeg: number): { effLatDeg: number; balticMask: number } {
   const lonIn =
-    smoothstep(PLANET_BALTIC_LON_MIN - 9.0, PLANET_BALTIC_LON_MIN + 3.0, lonDeg) *
-    (1.0 - smoothstep(PLANET_BALTIC_LON_MAX - 3.0, PLANET_BALTIC_LON_MAX + 9.0, lonDeg));
+    smoothstep(REAL_BALTIC_LON_MIN - 2.5, REAL_BALTIC_LON_MIN + 1.5, lonDeg) *
+    (1.0 - smoothstep(REAL_BALTIC_LON_MAX - 1.5, REAL_BALTIC_LON_MAX + 2.5, lonDeg));
   const latIn =
-    smoothstep(PLANET_BALTIC_LAT_MIN - 8.0, PLANET_BALTIC_LAT_MIN + 3.0, latDeg) *
-    (1.0 - smoothstep(PLANET_BALTIC_LAT_MAX - 3.0, PLANET_BALTIC_LAT_MAX + 8.0, latDeg));
-  const balticMask = lonIn * latIn;
-
-  if (balticMask <= 1e-4) {
-    return { effLatDeg: latDeg, balticMask: 0 };
-  }
-
-  const ty = clamp((latDeg - PLANET_BALTIC_LAT_MIN) / (PLANET_BALTIC_LAT_MAX - PLANET_BALTIC_LAT_MIN), 0, 1);
-  const realBalticLat = REAL_BALTIC_LAT_MIN + ty * (REAL_BALTIC_LAT_MAX - REAL_BALTIC_LAT_MIN);
+    smoothstep(REAL_BALTIC_LAT_MIN - 2.0, REAL_BALTIC_LAT_MIN + 1.0, latDeg) *
+    (1.0 - smoothstep(REAL_BALTIC_LAT_MAX - 1.0, REAL_BALTIC_LAT_MAX + 2.0, latDeg));
   return {
-    effLatDeg: latDeg + (realBalticLat - latDeg) * balticMask,
-    balticMask,
+    effLatDeg: latDeg,
+    balticMask: lonIn * latIn,
   };
 }
 
@@ -164,10 +152,13 @@ export class PlanetaryTemperatureField {
     this.upwellIsWater = new Uint8Array(uCount);
     this.upwellSeedBaseline = new Float32Array(uCount);
 
-    // Classic Baltic summer upwelling centers: Eastern Sweden coast & Gotland West (Visby)
-    const swedenSeedDir = latLonToDir(19.5, -11.4);
-    const gotlandWestSeedDir = latLonToDir(17.2, -8.8);
-    const olandSeedDir = latLonToDir(13.2, -13.2);
+    // Famous real-Earth coastal Ekman upwelling & advection sea-fog zones:
+    //  1. Baltic Sea / Eastern Sweden & Gotland West coast (57.2°N, 17.8°E)
+    //  2. San Francisco / California Coast (37.6°N, -123.0°W — iconic Golden Gate advection fog!)
+    //  3. Cape Town / Benguela Current (-33.5°S, 17.5°E)
+    const balticSeedDir = latLonToDir(57.2, 17.8);
+    const californiaSeedDir = latLonToDir(37.6, -123.0);
+    const benguelaSeedDir = latLonToDir(-33.5, 17.5);
 
     for (let iy = 0; iy < this.upwellingHeight; iy++) {
       const v = (iy + 0.5) / this.upwellingHeight;
@@ -193,14 +184,14 @@ export class PlanetaryTemperatureField {
           this.upwellNormE[idx] = n.nE;
           this.upwellNormS[idx] = n.nS;
 
-          // Seed realistic baseline summer upwelling along Eastern Sweden & Gotland West coast
-          const angSwe = Math.acos(clamp(dot3(dir, swedenSeedDir), -1, 1));
-          const angGot = Math.acos(clamp(dot3(dir, gotlandWestSeedDir), -1, 1));
-          const angOla = Math.acos(clamp(dot3(dir, olandSeedDir), -1, 1));
+          // Seed realistic baseline coastal Ekman upwelling at Baltic, California & Benguela coasts
+          const angBal = Math.acos(clamp(dot3(dir, balticSeedDir), -1, 1));
+          const angCal = Math.acos(clamp(dot3(dir, californiaSeedDir), -1, 1));
+          const angBen = Math.acos(clamp(dot3(dir, benguelaSeedDir), -1, 1));
           const seedEnv = Math.max(
-            Math.exp(-Math.pow(angSwe / 0.16, 2.0)) * 5.6,
-            Math.exp(-Math.pow(angGot / 0.14, 2.0)) * 6.0,
-            Math.exp(-Math.pow(angOla / 0.12, 2.0)) * 4.4
+            Math.exp(-Math.pow(angBal / 0.14, 2.0)) * 5.8,
+            Math.exp(-Math.pow(angCal / 0.15, 2.0)) * 6.4,
+            Math.exp(-Math.pow(angBen / 0.15, 2.0)) * 5.2
           );
           const coastWeight = smoothstep(-210.0, -24.0, geo.coastSdf);
           const seedDrop = seedEnv * coastWeight;

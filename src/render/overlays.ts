@@ -255,9 +255,9 @@ function buildFixedGlobalCurrentStations(sim: SeaSimulation): Vec3[] {
     }
   }
 
-  // 2. Extra dense fixed grid inside the Hero Baltic Sea basin (~250 fixed Baltic stations)
-  for (let lat = -2; lat <= 58; lat += 3.2) {
-    for (let lon = -42; lon <= 42; lon += 3.6) {
+  // 2. Extra dense stations across Baltic Sea, North Atlantic Gulf Stream & Kuroshio
+  for (let lat = 20; lat <= 64; lat += 6.0) {
+    for (let lon = -80; lon <= 40; lon += 7.5) {
       const dir = latLonToDir(lat, lon);
       const geo = sim.sampleGeographyAtDir(dir);
       if (!geo.isLand && geo.depth > 3.5) {
@@ -316,8 +316,9 @@ export function createOverlaySystem(sim: SeaSimulation): OverlaySystem {
   const rng = mulberry32(420691);
   const randomSphereDir = (balticBias: boolean): Vec3 => {
     if (balticBias) {
-      const lat = -4 + rng() * 64;
-      const lon = -46 + rng() * 92;
+      // Mid-latitude ocean & Europe/Americas bias for lively coastal sailing winds
+      const lat = -45 + rng() * 110;
+      const lon = -130 + rng() * 290;
       return latLonToDir(lat, lon);
     }
     const z = rng() * 2 - 1;

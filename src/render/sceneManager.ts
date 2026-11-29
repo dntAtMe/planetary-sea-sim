@@ -6,6 +6,7 @@ import { createTerrainSystem, TerrainSystem } from './terrainShader';
 import { createAtmospherePostPass, AtmospherePostPass } from './atmosphereShell';
 import { createFoamAdvectionBuffer, FoamAdvectionBuffer } from './foamBuffer';
 import { createOverlaySystem, OverlayFlags, OverlaySystem } from './overlays';
+import { createWorldLandmarksSystem, WorldLandmarksSystem } from './worldLandmarks';
 import { clamp } from '../sim/noise';
 import { PLANET_RADIUS, getTangentFrame, normalize3 } from '../sim/planetMath';
 import { Vec3 } from '../sim/types';
@@ -28,6 +29,7 @@ export class SceneManager {
   private readonly spaceSky: SpaceSkySystem;
   private readonly ocean: OceanSystem;
   private readonly terrain: TerrainSystem;
+  private readonly landmarks: WorldLandmarksSystem;
   private readonly atmospherePass: AtmospherePostPass;
   private readonly overlays: OverlaySystem;
 
@@ -53,7 +55,7 @@ export class SceneManager {
     showCurrentGrid: false,
   };
 
-  public yawRad = (315 * Math.PI) / 180;
+  public yawRad = (205 * Math.PI) / 180;
   public pitchRad = 0.20;
   public orbitDistance = 42.0;
   public targetOrbitDistance = 42.0;
@@ -178,12 +180,14 @@ export class SceneManager {
     this.spaceSky = createSpaceSkySystem();
     this.ocean = createOceanSystem(this.geoTexture, sim);
     this.terrain = createTerrainSystem(this.geoTexture, sim);
+    this.landmarks = createWorldLandmarksSystem(sim);
     this.overlays = createOverlaySystem(sim);
     this.atmospherePass = createAtmospherePostPass();
 
     this.scene.add(this.spaceSky.mesh);
     this.scene.add(this.ocean.mesh);
     this.scene.add(this.terrain.group);
+    this.scene.add(this.landmarks.group);
     this.scene.add(this.overlays.group);
 
     this.bindEvents(canvas);
@@ -616,16 +620,19 @@ export class SceneManager {
 
     this.spaceSky.update(atmo);
     this.terrain.update(this.sim, this.weatherTexture, this.cloudSpinRad);
+    this.landmarks.update(this.sim, safeDt, camAlt);
     this.overlays.update(this.sim, safeDt, this.overlayFlags, camAlt);
 
     // Pass 1A: Render terrain + shallow sandy/rocky seabed into seabedTarget for true underwater refraction & caustics!
     if (camAlt < 650) {
       this.ocean.mesh.visible = false;
       this.overlays.group.visible = false;
+      this.landmarks.group.visible = false;
       this.renderer.setRenderTarget(this.seabedTarget);
       this.renderer.render(this.scene, this.camera);
       this.ocean.mesh.visible = true;
       this.overlays.group.visible = true;
+      this.landmarks.group.visible = true;
     }
 
     this.ocean.update(

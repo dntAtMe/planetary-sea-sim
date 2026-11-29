@@ -160,7 +160,7 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
     float refractBlend = smoothstep(42.0, 3.0, depth) * 0.78;
     vec3 nShore = vec3(0.0);
     if (refractBlend > 0.01) {
-      vec2 txStep = vec2(1.0 / 512.0, 1.0 / 256.0);
+      vec2 txStep = vec2(1.0 / 1024.0, 1.0 / 512.0);
       float sR = texture2D(uGeoTex, vec2(fract(uv.x + txStep.x), uv.y)).g;
       float sL = texture2D(uGeoTex, vec2(fract(uv.x - txStep.x), uv.y)).g;
       float sD = texture2D(uGeoTex, vec2(uv.x, clamp(uv.y + txStep.y, 0.0, 1.0))).g;
