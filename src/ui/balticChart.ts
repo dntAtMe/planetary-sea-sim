@@ -3,6 +3,8 @@ import { BALTIC_PRESETS } from '../sim/balticGeography';
 import { clamp } from '../sim/noise';
 import { dirToEquirectUV, dot3, equirectUVToDir, latLonToDir } from '../sim/planetMath';
 
+export type GlobeMapLayer = 'radar' | 'sst' | 'swell';
+
 interface MapWindParticle {
   u: number;
   v: number;
@@ -11,13 +13,10 @@ interface MapWindParticle {
 }
 
 /**
- * Interactive Equirectangular Miniature Planet Weather & Sea Chart showing:
- * - Hero Baltic Sea basin + global archipelagos & polar caps
- * - Live localized planetary Cloud & Precipitation Radar layer (comma-shaped cyclones vs clear Highs!)
- * - Live meteorological Cold Front (blue triangles) & Warm Front (red semicircles) arcs + L/H centers
- * - Live animated 24h Day/Night Terminator shadow curve across the planet
- * - Animated wind streamlines & pinned world probes
- * - Click anywhere on the globe to jump straight into a Storm Front or Calm High!
+ * Interactive Equirectangular Miniature Planet Weather, Thermal & Swell Chart:
+ * - 'radar' mode: Live localized cloud & rain radar + Cold/Warm Fronts + L/H centers
+ * - 'sst'   mode: Live Sea Surface Temperature (SST) heatmap + cold Ekman coastal upwelling & Sea-Fog banks!
+ * - 'swell' mode: Live 64x32 Spherical Groundswell Energy propagation map + island wave shadows!
  */
 export class BalticChartView {
   private canvas: HTMLCanvasElement;
@@ -27,9 +26,16 @@ export class BalticChartView {
   private wxCanvas: HTMLCanvasElement;
   private wxCtx: CanvasRenderingContext2D;
   private wxImgData: ImageData;
+  private swellCanvas: HTMLCanvasElement;
+  private swellCtx: CanvasRenderingContext2D;
+  private swellImgData: ImageData;
   private lastWxVersion = -1;
+  private lastThermalVersion = -1;
+  private lastSwellVersion = -1;
   private particles: MapWindParticle[] = [];
   private onTeleportDir: (lat: number, lon: number) => void;
+
+  public activeLayer: GlobeMapLayer = 'radar';
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -51,6 +57,12 @@ export class BalticChartView {
     this.wxCtx = this.wxCanvas.getContext('2d')!;
     this.wxImgData = this.wxCtx.createImageData(sim.pressure.texWidth, sim.pressure.texHeight);
 
+    this.swellCanvas = document.createElement('canvas');
+    this.swellCanvas.width = sim.swellGrid.width;
+    this.swellCanvas.height = sim.swellGrid.height;
+    this.swellCtx = this.swellCanvas.getContext('2d')!;
+    this.swellImgData = this.swellCtx.createImageData(sim.swellGrid.width, sim.swellGrid.height);
+
     for (let i = 0; i < 110; i++) {
       this.particles.push({
         u: Math.random(),
@@ -68,6 +80,13 @@ export class BalticChartView {
       const lat = (0.5 - v) * 180;
       this.onTeleportDir(lat, lon);
     });
+  }
+
+  public setLayer(layer: GlobeMapLayer): void {
+    this.activeLayer = layer;
+    this.lastWxVersion = -1;
+    this.lastThermalVersion = -1;
+    this.lastSwellVersion = -1;
   }
 
   private prerenderBaseMap(): HTMLCanvasElement {
@@ -131,10 +150,13 @@ export class BalticChartView {
 
   private refreshWeatherRadar(): void {
     const p = this.sim.pressure;
-    if (p.weatherTexVersion === this.lastWxVersion) return;
+    const th = this.sim.temperature;
+    if (p.weatherTexVersion === this.lastWxVersion && th.thermalTexVersion === this.lastThermalVersion) return;
     this.lastWxVersion = p.weatherTexVersion;
+    this.lastThermalVersion = th.thermalTexVersion;
 
     const src = p.weatherData;
+    const thSrc = th.thermalData;
     const dst = this.wxImgData.data;
     const count = p.texWidth * p.texHeight;
 
@@ -142,19 +164,25 @@ export class BalticChartView {
       const b = i * 4;
       const cov = src[b + 0] / 255;
       const precip = src[b + 2] / 255;
+      const seaFog = thSrc[b + 2] / 255;
 
-      if (cov < 0.16 && precip < 0.08) {
+      if (cov < 0.16 && precip < 0.08 && seaFog < 0.15) {
         dst[b + 3] = 0;
         continue;
       }
 
-      // Soft white clouds -> glowing cyan/amber storm rain cores on weather radar!
-      const cloudA = clamp((cov - 0.14) * 0.56, 0, 0.52);
+      const cloudA = clamp((cov - 0.14) * 0.54, 0, 0.50);
       const rainA = clamp(precip * 0.72, 0, 0.68);
-      const alpha = Math.max(cloudA, rainA);
+      const fogA = clamp((seaFog - 0.12) * 0.78, 0, 0.62);
+      const alpha = Math.max(Math.max(cloudA, rainA), fogA);
 
       let r = 228, g = 240, bl = 252;
-      if (precip > 0.25) {
+      if (fogA > cloudA && fogA > rainA) {
+        // Luminous sea-foam mint-silver highlight for coastal Advection Sea-Fog Banks!
+        r = 165;
+        g = 243;
+        bl = 232;
+      } else if (precip > 0.25) {
         const pt = clamp((precip - 0.25) / 0.65, 0, 1);
         r = Math.round(228 * (1 - pt) + 56 * pt);
         g = Math.round(240 * (1 - pt) + 189 * pt);
@@ -174,6 +202,95 @@ export class BalticChartView {
     }
 
     this.wxCtx.putImageData(this.wxImgData, 0, 0);
+  }
+
+  private refreshSstOverlay(): void {
+    const th = this.sim.temperature;
+    if (th.thermalTexVersion === this.lastThermalVersion) return;
+    this.lastThermalVersion = th.thermalTexVersion;
+
+    const src = th.thermalData;
+    const dst = this.wxImgData.data;
+    const W = th.texWidth;
+    const H = th.texHeight;
+
+    for (let iy = 0; iy < H; iy++) {
+      const v = (iy + 0.5) / H;
+      for (let ix = 0; ix < W; ix++) {
+        const u = (ix + 0.5) / W;
+        const idx = iy * W + ix;
+        const b = idx * 4;
+        const dir = equirectUVToDir(u, v);
+        if (this.sim.geography.sampleDir(dir).isLand) {
+          dst[b + 3] = 0;
+          continue;
+        }
+        const sstNorm = src[b + 0] / 255; // ~0 = -2°C, 0.5 = 15°C, 0.85 = 27°C
+        const seaFog = src[b + 2] / 255;
+
+        // Crisp scientific SST palette: icy violet-blue -> cyan upwelling -> emerald -> warm gold -> coral!
+        let r = 20, g = 60, bl = 175;
+        if (sstNorm < 0.35) {
+          const t = sstNorm / 0.35;
+          r = Math.round(25 + t * 15);
+          g = Math.round(65 + t * 130);
+          bl = Math.round(185 + t * 50);
+        } else if (sstNorm < 0.62) {
+          const t = (sstNorm - 0.35) / 0.27;
+          r = Math.round(40 + t * 145);
+          g = Math.round(195 + t * 25);
+          bl = Math.round(235 - t * 145);
+        } else {
+          const t = clamp((sstNorm - 0.62) / 0.30, 0, 1);
+          r = Math.round(185 + t * 65);
+          g = Math.round(220 - t * 125);
+          bl = Math.round(90 - t * 50);
+        }
+        // Highlight dense marine advection fog banks with luminous frost-white tint
+        if (seaFog > 0.22) {
+          const f = clamp((seaFog - 0.22) * 1.15, 0, 0.78);
+          r = Math.round(r * (1 - f) + 235 * f);
+          g = Math.round(g * (1 - f) + 250 * f);
+          bl = Math.round(bl * (1 - f) + 255 * f);
+        }
+
+        dst[b + 0] = r;
+        dst[b + 1] = g;
+        dst[b + 2] = bl;
+        dst[b + 3] = 155;
+      }
+    }
+
+    this.wxCtx.putImageData(this.wxImgData, 0, 0);
+  }
+
+  private refreshSwellOverlay(): void {
+    const sg = this.sim.swellGrid;
+    if (sg.swellMapVersion === this.lastSwellVersion) return;
+    this.lastSwellVersion = sg.swellMapVersion;
+
+    const src = sg.swellHeightMap;
+    const dst = this.swellImgData.data;
+    const count = sg.width * sg.height;
+
+    for (let i = 0; i < count; i++) {
+      const b = i * 4;
+      const s = src[i] / 255;
+      if (s < 0.04) {
+        dst[b + 3] = 0;
+        continue;
+      }
+      // Deep indigo -> electric turquoise -> amber/magenta high groundswell!
+      const r = Math.round(clamp(s * 260, 15, 255));
+      const g = Math.round(clamp(120 + Math.sin(s * Math.PI) * 125, 40, 245));
+      const bl = Math.round(clamp(245 - s * 140, 70, 255));
+      dst[b + 0] = r;
+      dst[b + 1] = g;
+      dst[b + 2] = bl;
+      dst[b + 3] = Math.round(clamp(s * 0.92, 0.12, 0.78) * 255);
+    }
+
+    this.swellCtx.putImageData(this.swellImgData, 0, 0);
   }
 
   private drawFrontPolyline(
@@ -205,7 +322,6 @@ export class BalticChartView {
     }
     ctx.stroke();
 
-    // Draw classic meteorological triangles (cold front) or semicircles (warm front) along the arc
     for (let i = 1; i < screenPts.length - 1; i += 2) {
       const a = screenPts[i - 1];
       const b = screenPts[i];
@@ -249,14 +365,22 @@ export class BalticChartView {
     ctx.clearRect(0, 0, w, h);
     ctx.drawImage(this.baseMapCanvas, 0, 0, w, h);
 
-    // Live Localized Weather Radar (Comma-shaped cyclone cloud bands & storm precipitation cores!)
-    this.refreshWeatherRadar();
+    // Draw selected planetary layer: Radar (Clouds/Rain/Fog), SST + Upwelling Fog, or 64x32 Swell Grid!
     ctx.save();
     ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(this.wxCanvas, 0, 0, w, h);
+    if (this.activeLayer === 'radar') {
+      this.refreshWeatherRadar();
+      ctx.drawImage(this.wxCanvas, 0, 0, w, h);
+    } else if (this.activeLayer === 'sst') {
+      this.refreshSstOverlay();
+      ctx.drawImage(this.wxCanvas, 0, 0, w, h);
+    } else {
+      this.refreshSwellOverlay();
+      ctx.drawImage(this.swellCanvas, 0, 0, w, h);
+    }
     ctx.restore();
 
-    // Real 24h Day/Night Terminator Overlay across the planet map
+    // Real 24h Day/Night Terminator Overlay
     const atmo = this.sim.getAtmosphere();
     const cols = 36;
     const rows = 18;
@@ -269,7 +393,7 @@ export class BalticChartView {
         const dir = equirectUVToDir(u, v);
         const sunDot = dot3(dir, atmo.sunDir);
         if (sunDot < 0.06) {
-          const nightA = clamp((0.06 - sunDot) * 2.0, 0, 0.46);
+          const nightA = clamp((0.06 - sunDot) * 2.0, 0, 0.44);
           ctx.fillStyle = `rgba(3, 8, 20, ${nightA.toFixed(2)})`;
           ctx.fillRect(c * cw, r * ch, cw + 1, ch + 1);
         }
@@ -314,8 +438,8 @@ export class BalticChartView {
       ctx.stroke();
     }
 
-    // Meteorological Cold Fronts, Warm Fronts & Pressure Centers ('L' Cyclones & 'H' Anticyclones)
-    if (this.sim.config.localizedWeather) {
+    // Meteorological Cold/Warm Fronts & Pressure Centers
+    if (this.sim.config.localizedWeather && this.activeLayer === 'radar') {
       for (const c of this.sim.pressure.centers) {
         if (c.type === 'L') {
           const fronts = this.sim.pressure.getFrontPolylines(c);
@@ -344,13 +468,11 @@ export class BalticChartView {
       ctx.textBaseline = 'alphabetic';
     }
 
-    // Hero Baltic Sea label
     ctx.font = `700 ${Math.round(8.0 * dpr)}px Inter, sans-serif`;
     ctx.textAlign = 'center';
     ctx.fillStyle = 'rgba(215, 238, 250, 0.78)';
     ctx.fillText('BALTIC SEA', w * 0.50, h * 0.34);
 
-    // Preset location dots
     for (const preset of BALTIC_PRESETS) {
       const uv = dirToEquirectUV(latLonToDir(preset.lat, preset.lon));
       ctx.fillStyle = 'rgba(255, 255, 255, 0.48)';
@@ -359,7 +481,6 @@ export class BalticChartView {
       ctx.fill();
     }
 
-    // Fixed World Probes pinned on the globe
     for (const pin of this.sim.probes) {
       const uv = dirToEquirectUV(pin.dir);
       ctx.fillStyle = '#38bdf8';
@@ -371,14 +492,12 @@ export class BalticChartView {
       ctx.stroke();
     }
 
-    // Subsolar sun icon on map
     const sunUV = dirToEquirectUV(atmo.sunDir);
     ctx.fillStyle = '#fde047';
     ctx.beginPath();
     ctx.arc(sunUV.u * w, sunUV.v * h, 3.4 * dpr, 0, Math.PI * 2);
     ctx.fill();
 
-    // Camera / Vessel focus marker + heading cone
     const curUV = dirToEquirectUV(this.sim.focusDir);
     const px = curUV.u * w;
     const py = curUV.v * h;

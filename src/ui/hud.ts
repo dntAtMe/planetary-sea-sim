@@ -1,7 +1,7 @@
 import { SeaSimulation } from '../sim/seaSimulation';
 import { CameraMode, InteractionTool, SceneManager } from '../render/sceneManager';
 import { BALTIC_PRESETS } from '../sim/balticGeography';
-import { BalticChartView } from './balticChart';
+import { BalticChartView, GlobeMapLayer } from './balticChart';
 import { SpectrumChartView } from './spectrumChart';
 import { classifyBeaufort } from '../sim/windEngine';
 import { normalizeAngleDeg } from '../sim/noise';
@@ -111,6 +111,10 @@ export class NauticalHud {
             <span class="tele-label">Current / Barometer</span>
             <span class="tele-value emerald" id="tele-current">0.54 kt · 1013 hPa</span>
           </div>
+          <div class="tele-item">
+            <span class="tele-label">Air / Sea Temp (SST)</span>
+            <span class="tele-value warm" id="tele-temp">18.2°C / 16.5°C</span>
+          </div>
         </div>
       </div>
 
@@ -198,6 +202,10 @@ export class NauticalHud {
                     <span>Lee Shelter</span>
                     <span class="control-val" id="val-lee">Open Sea</span>
                   </div>
+                  <div class="control-label-line">
+                    <span>Thermal</span>
+                    <span class="control-val" id="val-thermal">Mild Maritime</span>
+                  </div>
                 </div>
               </div>
               <div class="control-row">
@@ -215,8 +223,9 @@ export class NauticalHud {
                 <button class="chip-btn wx-preset" data-kts="48" data-clouds="0.72" data-haze="0.48" title="Spawn fierce Cold Front Storm right here (while Highs stay clear elsewhere!)">Storm Here</button>
               </div>
               <div class="btn-group">
-                <button class="chip-btn" id="btn-jump-storm" title="Teleport directly into the nearest active Cold Front Storm on the globe">⚡ Go to Storm</button>
-                <button class="chip-btn" id="btn-jump-calm" title="Teleport directly into the nearest sunny Calm High-Pressure zone on the globe">☀ Go to Calm</button>
+                <button class="chip-btn" id="btn-jump-storm" title="Teleport directly into the nearest active Cold Front Storm on the globe">⚡ Storm</button>
+                <button class="chip-btn" id="btn-jump-calm" title="Teleport directly into the nearest sunny Calm High-Pressure zone on the globe">☀ Calm</button>
+                <button class="chip-btn" id="btn-jump-fog" title="Teleport directly into an active Baltic cold-upwelling Marine Advection Sea-Fog Bank!">🌫 Sea Fog</button>
               </div>
               <div class="control-row">
                 <div class="control-label-line">
@@ -275,8 +284,13 @@ export class NauticalHud {
       <!-- Bottom-Left Interactive Planet Map -->
       <div class="hud-panel chart-panel" id="chart-panel">
         <div class="chart-header">
-          <span>Mini-Planet Globe · Click to Jump</span>
-          <button class="icon-btn" id="btn-expand-chart">Expand</button>
+          <span>Mini-Planet Globe</span>
+          <div style="display:flex;gap:4px;">
+            <button class="icon-btn map-layer-btn active" data-layer="radar" title="Clouds, Rain Radar & Cold/Warm Fronts">Radar</button>
+            <button class="icon-btn map-layer-btn" data-layer="sst" title="Sea Surface Temperature (SST) & Cold Upwelling Fog">SST</button>
+            <button class="icon-btn map-layer-btn" data-layer="swell" title="64x32 Propagating Basin Groundswell Energy">Swell</button>
+            <button class="icon-btn" id="btn-expand-chart">Expand</button>
+          </div>
         </div>
         <div class="chart-canvas-wrap" style="height: 154px;">
           <canvas id="baltic-chart-canvas"></canvas>
@@ -316,8 +330,8 @@ export class NauticalHud {
     `;
 
     const ids = [
-      'tele-coords', 'tele-alt', 'tele-time', 'tele-wind', 'tele-waves', 'tele-fetch', 'tele-current',
-      'val-time', 'val-wx-regime', 'val-wind-spd', 'val-beaufort', 'val-wind-dir', 'val-lee', 'val-clouds', 'val-haze',
+      'tele-coords', 'tele-alt', 'tele-time', 'tele-wind', 'tele-waves', 'tele-fetch', 'tele-current', 'tele-temp',
+      'val-time', 'val-wx-regime', 'val-wind-spd', 'val-beaufort', 'val-wind-dir', 'val-lee', 'val-thermal', 'val-clouds', 'val-haze',
       'chart-loc-label', 'h-stw', 'h-sog', 'h-heel', 'h-pitch',
       'probe-card', 'probe-list', 'tool-hint',
       'controls-wrapper', 'controls-body', 'controls-collapse-label', 'chart-panel', 'buoy-card',
@@ -465,6 +479,27 @@ export class NauticalHud {
       }
       this.syncControlsFromSim();
       this.els['chart-loc-label'].textContent = 'Calm High-Pressure Zone';
+    });
+
+    this.root.querySelector('#btn-jump-fog')?.addEventListener('click', () => {
+      this.sim.config.localizedWeather = true;
+      this.sim.jumpToFogBank();
+      this.sceneMgr.syncAfterTeleport();
+      if (this.sceneMgr.cameraMode === 'planet') {
+        this.sceneMgr.setCameraMode('orbit');
+        this.syncCameraChips();
+      }
+      this.syncControlsFromSim();
+      this.els['chart-loc-label'].textContent = 'Coastal Upwelling Sea-Fog Bank';
+    });
+
+    this.root.querySelectorAll('.map-layer-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const layer = (btn as HTMLElement).dataset.layer as GlobeMapLayer;
+        this.chart.setLayer(layer);
+        this.root.querySelectorAll('.map-layer-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+      });
     });
 
     this.inputs.clouds.addEventListener('input', () => {
@@ -620,7 +655,11 @@ export class NauticalHud {
 
     const curKts = Math.hypot(cur.vx, cur.vz) * 1.943844;
     const localWx = this.sim.sampleLocalWeatherAtDir(this.sim.focusDir);
+    const localTh = this.sim.sampleThermalAtDir(this.sim.focusDir);
+    const propSwell = this.sim.sampleSwellAtDir(this.sim.focusDir);
     this.els['tele-current'].textContent = `${curKts.toFixed(2)} kt · ${Math.round(localWx.pressureHpa)} hPa`;
+    const fogTag = localTh.marineFogDensity > 0.25 ? ' · FOG' : '';
+    this.els['tele-temp'].textContent = `${localTh.airTempC.toFixed(1)}° / ${localTh.sstC.toFixed(1)}°C${fogTag}`;
     this.els['val-wx-regime'].textContent = localWx.regimeLabel;
 
     this.els['val-time'].textContent = timeStr;
@@ -631,9 +670,11 @@ export class NauticalHud {
     const liveBft = classifyBeaufort(wind.speedKnots);
     this.els['val-wind-spd'].textContent = `${wind.speedKnots.toFixed(1)} kt live`;
     this.els['val-beaufort'].textContent = `Bft ${liveBft.force} · ${liveBft.label}`;
-    this.els['val-wind-dir'].textContent = `${String(Math.round(wind.fromDeg)).padStart(3, '0')}° ${degToCompass(wind.fromDeg)} (swell ${String(Math.round(sea.swellFromDeg)).padStart(3, '0')}°)`;
+    this.els['val-wind-dir'].textContent = `${String(Math.round(wind.fromDeg)).padStart(3, '0')}° ${degToCompass(wind.fromDeg)} (swell ${propSwell.swellHsM.toFixed(1)}m/${String(Math.round(sea.swellFromDeg)).padStart(3, '0')}°)`;
     this.els['val-lee'].textContent =
       wind.leeFactor > 0.92 ? 'Open Sea (100%)' : `Sheltered (${Math.round(wind.leeFactor * 100)}%)`;
+    const dSign = localTh.airSeaDeltaC >= 0 ? '+' : '';
+    this.els['val-thermal'].textContent = `${localTh.thermalLabel} (Δ${dSign}${localTh.airSeaDeltaC.toFixed(1)}°)`;
     this.els['val-clouds'].textContent = `${Math.round(localWx.cloudCoverage * 100)}% local`;
     this.els['val-haze'].textContent = `${Math.round(this.sim.config.haze * 100)}%`;
     this.compassArrowEl.style.transform = `rotate(${wind.fromDeg.toFixed(1)}deg)`;
@@ -650,16 +691,17 @@ export class NauticalHud {
       for (const pin of this.sim.probes) {
         const ps = this.sim.sampleSurfaceAtDir(pin.dir);
         const pw10 = this.sim.sampleWindAtDir(pin.dir, 10.0);
+        const pTh = this.sim.sampleThermalAtDir(pin.dir);
         const baro = this.sim.pressure.samplePressureHpa(pin.dir, atmo.sunDir);
         const pCur = Math.hypot(ps.currentX, ps.currentZ) * 1.943844;
         const eSign = ps.height >= 0 ? '+' : '';
         rows.push(
-          `<div style="display:flex;justify-content:space-between;gap:8px;border-top:1px solid rgba(140,195,230,0.12);padding-top:3px;">` +
+          `<div style="display:flex;justify-content:space-between;gap:6px;border-top:1px solid rgba(140,195,230,0.12);padding-top:3px;">` +
             `<span style="color:var(--accent)">P${pin.id}</span>` +
             `<span>Y:${eSign}${ps.height.toFixed(2)}m</span>` +
-            `<span>D:${ps.depth.toFixed(0)}m</span>` +
-            `<span>W:${pw10.speedKnots.toFixed(0)}kt/${Math.round(pw10.fromDeg)}°</span>` +
+            `<span>W:${pw10.speedKnots.toFixed(0)}kt</span>` +
             `<span>C:${pCur.toFixed(2)}kt</span>` +
+            `<span>${pTh.sstC.toFixed(0)}°/${pTh.airTempC.toFixed(0)}°</span>` +
             `<span>${Math.round(baro)}hPa</span>` +
           `</div>`
         );
