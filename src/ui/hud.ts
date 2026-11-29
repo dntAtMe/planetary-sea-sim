@@ -284,8 +284,8 @@ export class NauticalHud {
       <!-- Bottom-Left Interactive Planet Map -->
       <div class="hud-panel chart-panel" id="chart-panel">
         <div class="chart-header">
-          <span>Mini-Planet Globe</span>
-          <div style="display:flex;gap:4px;">
+          <span>Globe</span>
+          <div style="display:flex;gap:3px;">
             <button class="icon-btn map-layer-btn active" data-layer="radar" title="Clouds, Rain Radar & Cold/Warm Fronts">Radar</button>
             <button class="icon-btn map-layer-btn" data-layer="sst" title="Sea Surface Temperature (SST) & Cold Upwelling Fog">SST</button>
             <button class="icon-btn map-layer-btn" data-layer="swell" title="64x32 Propagating Basin Groundswell Energy">Swell</button>
@@ -670,11 +670,16 @@ export class NauticalHud {
     const liveBft = classifyBeaufort(wind.speedKnots);
     this.els['val-wind-spd'].textContent = `${wind.speedKnots.toFixed(1)} kt live`;
     this.els['val-beaufort'].textContent = `Bft ${liveBft.force} · ${liveBft.label}`;
-    this.els['val-wind-dir'].textContent = `${String(Math.round(wind.fromDeg)).padStart(3, '0')}° ${degToCompass(wind.fromDeg)} (swell ${propSwell.swellHsM.toFixed(1)}m/${String(Math.round(sea.swellFromDeg)).padStart(3, '0')}°)`;
+    this.els['val-wind-dir'].textContent = `${String(Math.round(wind.fromDeg)).padStart(3, '0')}° ${degToCompass(wind.fromDeg)} · Sw ${propSwell.swellHsM.toFixed(1)}m`;
     this.els['val-lee'].textContent =
       wind.leeFactor > 0.92 ? 'Open Sea (100%)' : `Sheltered (${Math.round(wind.leeFactor * 100)}%)`;
     const dSign = localTh.airSeaDeltaC >= 0 ? '+' : '';
-    this.els['val-thermal'].textContent = `${localTh.thermalLabel} (Δ${dSign}${localTh.airSeaDeltaC.toFixed(1)}°)`;
+    const shortThermal = localTh.thermalLabel
+      .replace('Advection Sea Fog', 'Sea Fog')
+      .replace('Unstable Convective', 'Convective')
+      .replace('Thermal Inversion', 'Inversion')
+      .replace('Cold Upwelling', 'Upwelling');
+    this.els['val-thermal'].textContent = `${shortThermal} (${dSign}${localTh.airSeaDeltaC.toFixed(1)}°)`;
     this.els['val-clouds'].textContent = `${Math.round(localWx.cloudCoverage * 100)}% local`;
     this.els['val-haze'].textContent = `${Math.round(this.sim.config.haze * 100)}%`;
     this.compassArrowEl.style.transform = `rotate(${wind.fromDeg.toFixed(1)}deg)`;
