@@ -4,6 +4,7 @@ import { createSpaceSkySystem, SpaceSkySystem } from './skyShader';
 import { createOceanSystem, OceanSystem } from './oceanShader';
 import { createTerrainSystem, TerrainSystem } from './terrainShader';
 import { createAtmospherePostPass, AtmospherePostPass } from './atmosphereShell';
+import { createFoamAdvectionBuffer, FoamAdvectionBuffer } from './foamBuffer';
 import { createOverlaySystem, OverlayFlags, OverlaySystem } from './overlays';
 import { clamp } from '../sim/noise';
 import { PLANET_RADIUS, getTangentFrame, normalize3 } from '../sim/planetMath';
@@ -21,15 +22,22 @@ export class SceneManager {
   private readonly geoTexture: THREE.DataTexture;
   private readonly weatherTexture: THREE.DataTexture;
   private lastWeatherTexVersion = -1;
+  private readonly thermalTexture: THREE.DataTexture;
+  private lastThermalTexVersion = -1;
+  private readonly foamBuffer: FoamAdvectionBuffer;
   private readonly spaceSky: SpaceSkySystem;
   private readonly ocean: OceanSystem;
   private readonly terrain: TerrainSystem;
   private readonly atmospherePass: AtmospherePostPass;
   private readonly overlays: OverlaySystem;
 
-  // Offscreen HDR + Hardware DepthTexture render target for pixel-exact atmosphere/cloud occlusion
+  // Offscreen HDR + Hardware DepthTexture targets (Seabed Refraction Pass 1A -> Full Scene Pass 1B -> Atmosphere Pass 2)
+  private seabedTarget: THREE.WebGLRenderTarget;
+  private seabedDepthTexture: THREE.DepthTexture;
   private sceneTarget: THREE.WebGLRenderTarget;
   private depthTexture: THREE.DepthTexture;
+  private bufWidth = 1280;
+  private bufHeight = 720;
 
   private readonly sunLight: THREE.DirectionalLight;
   private readonly hemiLight: THREE.HemisphereLight;
@@ -89,6 +97,18 @@ export class SceneManager {
 
     const bufW = Math.max(1, Math.floor(window.innerWidth * dpr));
     const bufH = Math.max(1, Math.floor(window.innerHeight * dpr));
+    this.bufWidth = bufW;
+    this.bufHeight = bufH;
+
+    this.seabedDepthTexture = new THREE.DepthTexture(bufW, bufH, THREE.UnsignedIntType);
+    this.seabedTarget = new THREE.WebGLRenderTarget(bufW, bufH, {
+      type: THREE.HalfFloatType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: true,
+      depthTexture: this.seabedDepthTexture,
+    });
+
     this.depthTexture = new THREE.DepthTexture(bufW, bufH, THREE.UnsignedIntType);
     this.sceneTarget = new THREE.WebGLRenderTarget(bufW, bufH, {
       type: THREE.HalfFloatType,
@@ -132,6 +152,24 @@ export class SceneManager {
     this.weatherTexture.flipY = false;
     this.weatherTexture.needsUpdate = true;
     this.lastWeatherTexVersion = p.weatherTexVersion;
+
+    const th = sim.temperature;
+    this.thermalTexture = new THREE.DataTexture(
+      th.thermalData,
+      th.texWidth,
+      th.texHeight,
+      THREE.RGBAFormat,
+      THREE.UnsignedByteType
+    );
+    this.thermalTexture.minFilter = THREE.LinearFilter;
+    this.thermalTexture.magFilter = THREE.LinearFilter;
+    this.thermalTexture.wrapS = THREE.RepeatWrapping;
+    this.thermalTexture.wrapT = THREE.ClampToEdgeWrapping;
+    this.thermalTexture.flipY = false;
+    this.thermalTexture.needsUpdate = true;
+    this.lastThermalTexVersion = th.thermalTexVersion;
+
+    this.foamBuffer = createFoamAdvectionBuffer();
 
     this.sunLight = new THREE.DirectionalLight(0xfff4e0, 2.2);
     this.hemiLight = new THREE.HemisphereLight(0x7ab4e8, 0x122634, 0.85);
@@ -188,6 +226,9 @@ export class SceneManager {
 
       const bufW = Math.max(1, Math.floor(window.innerWidth * dpr));
       const bufH = Math.max(1, Math.floor(window.innerHeight * dpr));
+      this.bufWidth = bufW;
+      this.bufHeight = bufH;
+      this.seabedTarget.setSize(bufW, bufH);
       this.sceneTarget.setSize(bufW, bufH);
     });
 
@@ -565,23 +606,55 @@ export class SceneManager {
       this.weatherTexture.needsUpdate = true;
       this.lastWeatherTexVersion = this.sim.pressure.weatherTexVersion;
     }
+    if (this.sim.temperature.thermalTexVersion !== this.lastThermalTexVersion) {
+      this.thermalTexture.needsUpdate = true;
+      this.lastThermalTexVersion = this.sim.temperature.thermalTexVersion;
+    }
+
+    // Step persistent Ping-Pong GPU Foam & Wake Advection Buffer!
+    this.foamBuffer.update(this.renderer, this.sim, safeDt);
 
     this.spaceSky.update(atmo);
-    this.ocean.update(this.sim, this.camera.position, this.weatherTexture, this.cloudSpinRad, safeDt);
     this.terrain.update(this.sim, this.weatherTexture, this.cloudSpinRad);
     this.overlays.update(this.sim, safeDt, this.overlayFlags, camAlt);
 
-    // Pass 1: Render space, planet terrain, spherical ocean, sailboat & buoys into HDR + DepthTexture
+    // Pass 1A: Render terrain + shallow sandy/rocky seabed into seabedTarget for true underwater refraction & caustics!
+    if (camAlt < 650) {
+      this.ocean.mesh.visible = false;
+      this.overlays.group.visible = false;
+      this.renderer.setRenderTarget(this.seabedTarget);
+      this.renderer.render(this.scene, this.camera);
+      this.ocean.mesh.visible = true;
+      this.overlays.group.visible = true;
+    }
+
+    this.ocean.update(
+      this.sim,
+      this.camera,
+      this.weatherTexture,
+      this.thermalTexture,
+      this.foamBuffer.getTexture(),
+      this.foamBuffer.worldSpanM,
+      this.seabedTarget.texture,
+      this.seabedDepthTexture,
+      this.bufWidth,
+      this.bufHeight,
+      this.cloudSpinRad,
+      safeDt
+    );
+
+    // Pass 1B: Render space, planet terrain, spherical ocean (with seabed refraction + caustics + persistent foam!), sailboat & buoys into HDR + DepthTexture
     this.renderer.setRenderTarget(this.sceneTarget);
     this.renderer.render(this.scene, this.camera);
 
-    // Pass 2: Composite exact depth-tested Rayleigh atmosphere + 3D volumetric clouds to screen!
+    // Pass 2: Composite exact depth-tested Rayleigh atmosphere + 3D volumetric clouds + rain curtains + marine advection sea fog!
     this.atmospherePass.update(
       this.sim,
       this.camera,
       this.sceneTarget.texture,
       this.depthTexture,
       this.weatherTexture,
+      this.thermalTexture,
       this.cloudSpinRad
     );
     this.renderer.setRenderTarget(null);

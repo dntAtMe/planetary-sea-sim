@@ -38,7 +38,7 @@ const TERRAIN_VERTEX_SHADER = /* glsl */ `
     float elev = geo.r;
     float sdf = geo.g;
 
-    float radialElev = sdf > -12.0 ? elev : -26.0;
+    float radialElev = elev > -16.0 ? elev : -26.0;
     vec3 worldPos = u * (PLANET_R + radialElev);
 
     vec2 texel = vec2(1.0 / 512.0, 1.0 / 256.0);
@@ -104,7 +104,8 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
   }
 
   void main() {
-    if (vElevation < -0.5 || vCoastSdf < -8.0) {
+    // Render land AND shallow underwater sandy/rocky seabed down to -15m so Ocean shader can refract real bathymetry + caustics!
+    if (vElevation < -15.5) {
       discard;
     }
 
@@ -117,6 +118,8 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     float polarSnow = smoothstep(0.76, 0.90, absLat + (n1 - 0.5) * 0.14);
     float northRock = smoothstep(0.32, 0.72, absLat);
 
+    vec3 deepSeabed  = vec3(0.16, 0.21, 0.18);
+    vec3 wetSandBed  = vec3(0.56, 0.50, 0.35);
     vec3 sandShore   = vec3(0.58, 0.52, 0.39);
     vec3 graniteRock = vec3(0.34, 0.36, 0.38);
     vec3 shoreCol    = mix(sandShore, graniteRock, northRock);
@@ -126,11 +129,18 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     vec3 mountainRock = vec3(0.32, 0.33, 0.31);
     vec3 snowCap      = vec3(0.86, 0.90, 0.95);
 
-    vec3 albedo = mix(shoreCol, coastalGrass, smoothstep(1.2, 10.0, vElevation));
-    albedo = mix(albedo, borealPine, smoothstep(10.0, 44.0, vElevation));
-    albedo = mix(albedo, mountainRock, smoothstep(78.0, 118.0, vElevation));
-    albedo = mix(albedo, snowCap, max(polarSnow, smoothstep(104.0, 132.0, vElevation)));
-    albedo *= 0.80 + 0.38 * detail;
+    vec3 seabedCol = mix(deepSeabed, mix(wetSandBed, graniteRock * 0.95, northRock * 0.65), smoothstep(-13.0, -0.8, vElevation));
+    // Subtle sand-ripple & pebble variation on shallow seabed
+    float pebble = noise3(U * 380.0);
+    seabedCol *= 0.78 + 0.42 * (detail * 0.6 + pebble * 0.4);
+
+    vec3 landAlbedo = mix(shoreCol, coastalGrass, smoothstep(1.2, 10.0, vElevation));
+    landAlbedo = mix(landAlbedo, borealPine, smoothstep(10.0, 44.0, vElevation));
+    landAlbedo = mix(landAlbedo, mountainRock, smoothstep(78.0, 118.0, vElevation));
+    landAlbedo = mix(landAlbedo, snowCap, max(polarSnow, smoothstep(104.0, 132.0, vElevation)));
+    landAlbedo *= 0.80 + 0.38 * detail;
+
+    vec3 albedo = mix(seabedCol, landAlbedo, smoothstep(-0.6, 0.4, vElevation));
 
     float slope = 1.0 - clamp(dot(vNormal, U), 0.0, 1.0);
     albedo = mix(albedo, mix(vec3(0.62, 0.60, 0.54), graniteRock, northRock), smoothstep(0.08, 0.28, slope));
@@ -166,7 +176,7 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     vec3 lit = albedo * (amb * 0.85 + sunCol * NdotL * 0.64 * cloudShadow + moonCol * NdotM * 0.38);
 
     float nightMask = 1.0 - smoothstep(-0.14, 0.06, sunElev);
-    if (nightMask > 0.02 && polarSnow < 0.5) {
+    if (nightMask > 0.02 && polarSnow < 0.5 && vElevation > 0.5) {
       float coastBand = smoothstep(2.0, 14.0, vCoastSdf) * (1.0 - smoothstep(18.0, 85.0, vCoastSdf));
       vec3 gPos = U * 260.0;
       vec3 gCell = floor(gPos);

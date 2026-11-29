@@ -17,6 +17,7 @@ export interface AtmospherePostPass {
     colorTex: THREE.Texture,
     depthTex: THREE.DepthTexture,
     weatherTex: THREE.DataTexture,
+    thermalTex: THREE.DataTexture,
     cloudSpinRad: number
   ) => void;
 }
@@ -43,6 +44,7 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
   uniform sampler2D tColor;
   uniform sampler2D tDepth;
   uniform sampler2D uWeatherTex; // Equirectangular Nubis Weather Map: R=coverage, G=cloudType, B=precip, A=windNorm
+  uniform sampler2D uThermalTex; // Equirectangular Thermal Map: R=SST, G=AirTemp, B=MarineFog, A=Instability
 
   uniform mat4 uInvProj;
   uniform mat4 uCamWorld;
@@ -146,12 +148,16 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
     if (hNorm <= 0.0 || hNorm >= 1.0) return 0.0;
 
     vec3 u = p / r;
-    vec4 wx = texture2D(uWeatherTex, dirToEquirectUV(u));
+    vec2 eqUV = dirToEquirectUV(u);
+    vec4 wx = texture2D(uWeatherTex, eqUV);
+    vec4 th = texture2D(uThermalTex, eqUV);
     wxOut = wx;
-    float coverage = wx.r;
+    // Unstable cold-air outbreaks over warm water (th.a > 0.55) trigger extra convective cumulus coverage!
+    float convBoost = smoothstep(0.55, 0.92, th.a) * 0.16;
+    float coverage = clamp(wx.r + convBoost, 0.0, 1.0);
     if (coverage < 0.025) return 0.0;
 
-    float cloudType = wx.g;
+    float cloudType = clamp(wx.g + convBoost * 0.85, 0.0, 1.0);
     float precip = wx.b;
     float heightProfile = cloudHeightGradient(hNorm, cloudType);
     if (heightProfile < 0.005) return 0.0;
@@ -301,9 +307,12 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
       optDepthM += dM;
 
       vec3 uP = p / rP;
-      vec4 localWx = texture2D(uWeatherTex, dirToEquirectUV(uP));
+      vec2 eqP = dirToEquirectUV(uP);
+      vec4 localWx = texture2D(uWeatherTex, eqP);
+      vec4 localTh = texture2D(uThermalTex, eqP);
       float localCov = localWx.r;
       float localPrecip = localWx.b;
+      float localSeaFog = localTh.b;
 
       float sunDotP = dot(uP, uSunDir);
       float sunDay = smoothstep(-0.16, 0.22, sunDotP);
@@ -312,7 +321,6 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
       vec3 sunTint = mix(vec3(1.0, 0.96, 0.92), vec3(1.0, 0.42, 0.16), sunTwi);
       vec3 viewTrans = exp(-(betaR * optDepthR * 0.42 + vec3(betaM * optDepthM * 0.55)));
 
-      // Clear High-pressure skies glow vivid Nordic blue; inside Storm Fronts air shifts moody slate-grey!
       float clearBlueMask = 1.0 - localCov * 0.52;
       rayleighSum += viewTrans * sunTint * dR * sunDay * (0.42 + 0.58 * clearBlueMask);
       mieSum += viewTrans * sunTint * dM * (sunDay + sunTwi * 0.65);
@@ -324,16 +332,31 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
       float moonVis = smoothstep(-0.08, 0.22, dot(uP, uMoonDir)) * (1.0 - sunDay * 0.85) * uMoonPhase;
       skyFillSum += viewTrans * vec3(0.03, 0.06, 0.13) * dR * moonVis * 0.00024;
 
-      // Visible diagonal Rain / Squall Shafts descending beneath heavy storm-front cores!
-      if (belowCloudTop && alt < 130.0 && localPrecip > 0.36 && t > 35.0 && t < 1500.0) {
-        float rainBand = smoothstep(0.36, 0.82, localPrecip) * (1.0 - smoothstep(105.0, 132.0, alt));
-        float streak = noise3(uP * 85.0 + vec3(0.0, alt * 0.015 + uSimTime * 0.22, 0.0));
-        float rainDens = rainBand * smoothstep(0.28, 0.78, streak) * 0.00145;
+      // 1A. Visible Rain Squall Curtains & Visibility Fronts beneath dense L Cyclone storm cores!
+      if (belowCloudTop && alt < 135.0 && localPrecip > 0.34 && t > 14.0 && t < 1550.0) {
+        float rainBand = smoothstep(0.34, 0.80, localPrecip) * (1.0 - smoothstep(105.0, 135.0, alt));
+        float streak = noise3(uP * 85.0 + vec3(0.0, alt * 0.015 + uSimTime * 0.24, 0.0));
+        // Inside intense squall cores (precip > 0.55), continuous mist drops visibility dramatically!
+        float squallVeil = smoothstep(0.52, 0.92, localPrecip) * 0.0018;
+        float rainDens = rainBand * (smoothstep(0.24, 0.78, streak) * 0.0021 + squallVeil);
         float rSigma = rainDens * atmoDt;
         float rStepT = exp(-rSigma);
-        vec3 rainCol = mix(vec3(0.02, 0.03, 0.05), vec3(0.22, 0.27, 0.33), sunDay);
+        vec3 rainCol = mix(vec3(0.02, 0.03, 0.05), vec3(0.24, 0.29, 0.35), sunDay);
         rainScatter += rainTrans * rainCol * (1.0 - rStepT);
         rainTrans *= rStepT;
+      }
+
+      // 1B. Localized Marine Advection Sea-Fog Banks (warm air over cold Ekman upwelling water, 0..64m)!
+      if (belowCloudTop && alt < 68.0 && localSeaFog > 0.08 && t > 8.0 && t < 1400.0) {
+        float fogHeight = (1.0 - smoothstep(18.0, 64.0, alt)) * smoothstep(0.08, 0.65, localSeaFog);
+        float wisp = noise3(uP * 42.0 + vec3(uSimTime * 0.014, alt * 0.04, -uSimTime * 0.011));
+        float bankDens = fogHeight * (0.45 + 0.75 * smoothstep(0.22, 0.82, wisp)) * 0.0046;
+        float fSigma = bankDens * atmoDt;
+        float fStepT = exp(-fSigma);
+        vec3 fogCol = mix(vec3(0.025, 0.04, 0.065), vec3(0.68, 0.75, 0.82), sunDay);
+        fogCol = mix(fogCol, vec3(0.84, 0.54, 0.36), sunTwi * 0.55);
+        rainScatter += rainTrans * fogCol * (1.0 - fStepT);
+        rainTrans *= fStepT;
       }
     }
 
@@ -480,6 +503,7 @@ export function createAtmospherePostPass(): AtmospherePostPass {
       tColor: { value: null },
       tDepth: { value: null },
       uWeatherTex: { value: null },
+      uThermalTex: { value: null },
       uInvProj: { value: new THREE.Matrix4() },
       uCamWorld: { value: new THREE.Matrix4() },
       uCamPos: { value: new THREE.Vector3() },
@@ -510,12 +534,13 @@ export function createAtmospherePostPass(): AtmospherePostPass {
     scene,
     camera,
     material,
-    update(sim, mainCamera, colorTex, depthTex, weatherTex, cloudSpinRad) {
+    update(sim, mainCamera, colorTex, depthTex, weatherTex, thermalTex, cloudSpinRad) {
       const u = material.uniforms;
       const atmo = sim.getAtmosphere();
       u.tColor.value = colorTex;
       u.tDepth.value = depthTex;
       u.uWeatherTex.value = weatherTex;
+      u.uThermalTex.value = thermalTex;
       u.uInvProj.value.copy(mainCamera.projectionMatrixInverse);
       u.uCamWorld.value.copy(mainCamera.matrixWorld);
       u.uCamPos.value.copy(mainCamera.position);

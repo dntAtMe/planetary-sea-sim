@@ -9,8 +9,15 @@ export interface OceanSystem {
   material: THREE.ShaderMaterial;
   update: (
     sim: SeaSimulation,
-    cameraPos: THREE.Vector3,
+    camera: THREE.PerspectiveCamera,
     weatherTex: THREE.DataTexture,
+    thermalTex: THREE.DataTexture,
+    foamBufferTex: THREE.Texture,
+    foamSpanM: number,
+    seabedColorTex: THREE.Texture,
+    seabedDepthTex: THREE.DepthTexture,
+    bufWidth: number,
+    bufHeight: number,
     cloudSpinRad: number,
     dt: number
   ) => void;
@@ -94,6 +101,7 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
   uniform float uTime;
   uniform float uSignificantHs;
   uniform float uFocusWindMs;
+  uniform vec3 uWindDir3D;
 
   varying vec3 vWorldPos;
   varying vec3 vSphereDir;
@@ -103,6 +111,8 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
   varying float vDepth;
   varying float vCoastSdf;
   varying float vImpulseFoam;
+  varying float vPlungeBreaker;
+  varying float vViewDepth;
 
   vec2 dirToEquirectUV(vec3 u) {
     float lon = atan(u.x, u.z);
@@ -123,7 +133,6 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
     vec3 baseWorld = u * PLANET_R;
     float distToCam = length(baseWorld - cameraPosition);
 
-    // Regional wave scaling: smoothly modulate distant waves by local planetary weather map!
     float angFromFocus = acos(clamp(dot(u, uFocusDir), -1.0, 1.0));
     float regionalScale = 1.0;
     if (angFromFocus > 0.05) {
@@ -137,6 +146,16 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
     float distFade = 1.0 - smoothstep(420.0, 1850.0, distToCam);
     float waveAtten = shoreDamp * altFade * distFade;
 
+    vec3 east = normalize(vec3(u.z, 0.0, -u.x) + vec3(0.0001, 0.0, 0.0));
+    vec3 north = normalize(cross(u, east));
+    vec3 south = -north;
+
+    // Surface current vector (Baltic basin circulation + coastal outflow + Ekman wind drift)
+    // Used for Wave-Current Interaction ("Wind Against Tide" opposing current steepening!)
+    vec3 wTan = normalize(uWindDir3D - dot(uWindDir3D, u) * u + vec3(0.0001));
+    float ekSpd = uFocusWindMs * 0.024 * smoothstep(1.0, 12.0, depth);
+    vec3 cur3D = east * geo.b + south * geo.a + wTan * ekSpd;
+
     // Snell's Law Coastal Bathymetric Refraction
     float refractBlend = smoothstep(42.0, 3.0, depth) * 0.78;
     vec3 nShore = vec3(0.0);
@@ -146,8 +165,6 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
       float sL = texture2D(uGeoTex, vec2(fract(uv.x - txStep.x), uv.y)).g;
       float sD = texture2D(uGeoTex, vec2(uv.x, clamp(uv.y + txStep.y, 0.0, 1.0))).g;
       float sU = texture2D(uGeoTex, vec2(uv.x, clamp(uv.y - txStep.y, 0.0, 1.0))).g;
-      vec3 east = normalize(vec3(u.z, 0.0, -u.x) + vec3(0.0001, 0.0, 0.0));
-      vec3 north = normalize(cross(u, east));
       vec3 gradS = east * (sR - sL) - north * (sD - sU);
       float gLen = length(gradS);
       if (gLen > 0.0001) nShore = gradS / gLen;
@@ -175,6 +192,12 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
         float tLen = length(tVec);
         if (tLen < 0.08) continue;
         tVec /= tLen;
+
+        // Wave-Current Opposing Steepening ("Wind Against Tide"):
+        // Positive oppCurrent = wave travels AGAINST the current -> steeper, taller standing chop!
+        float oppCurrent = -dot(tVec, cur3D);
+        amp *= clamp(1.0 + oppCurrent * 0.42, 0.78, 1.48);
+        Q *= clamp(1.0 + oppCurrent * 0.65, 0.72, 1.52);
 
         if (refractBlend > 0.01 && length(nShore) > 0.5) {
           float alignShore = dot(tVec, nShore);
@@ -207,6 +230,20 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
         dispH += surfAmp * cS;
         slope -= nShore * (kSurf * surfAmp * sS);
         compression += kSurf * surfAmp * 0.55 * cS;
+      }
+    }
+
+    // McCowan H/d > 0.78 Breaking Shore Plungers (curling plunging lip toward the beach!)
+    float plungeBreaker = 0.0;
+    if (depth > 0.25 && depth < 14.0 && dispH > 0.08 && length(nShore) > 0.5) {
+      float hOverD = (2.0 * dispH) / max(depth, 0.45);
+      plungeBreaker = smoothstep(0.68, 0.96, hOverD) * altFade * distFade;
+      if (plungeBreaker > 0.01) {
+        // Push wave crest forward into a curling plunging breaker lip!
+        float curlPush = plungeBreaker * min(dispH * 0.65, 1.2);
+        dispT += nShore * curlPush;
+        slope += nShore * (plungeBreaker * 0.52);
+        compression += plungeBreaker * 0.58;
       }
     }
 
@@ -245,8 +282,11 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
     vJacobian = clamp(1.0 - compression, 0.08, 2.0);
     vWaveHeight = dispH;
     vImpulseFoam = clamp(impulseFoam, 0.0, 1.0);
+    vPlungeBreaker = plungeBreaker;
 
-    gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+    vec4 viewPos = viewMatrix * vec4(worldPos, 1.0);
+    vViewDepth = -viewPos.z;
+    gl_Position = projectionMatrix * viewPos;
   }
 `;
 
@@ -264,15 +304,25 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
   varying float vDepth;
   varying float vCoastSdf;
   varying float vImpulseFoam;
+  varying float vPlungeBreaker;
+  varying float vViewDepth;
 
-  uniform sampler2D uNormalMap;   // 256px periodic 96-mode spectral wave normal + height map
-  uniform sampler2D uFoamMap;     // 256px periodic Worley cellular lacy foam + bubble-web map
-  uniform sampler2D uWeatherTex;  // 128x64 live planetary Nubis Weather Map (R=cov, G=type, B=precip, A=windNorm)
+  uniform sampler2D uNormalMap;     // 256px periodic 96-mode spectral wave normal + height map
+  uniform sampler2D uFoamMap;       // 256px periodic Worley cellular lacy foam + bubble-web map
+  uniform sampler2D uWeatherTex;    // 128x64 Nubis Weather Map (R=cov, G=type, B=precip, A=windNorm)
+  uniform sampler2D uThermalTex;    // 128x64 Thermal Map (R=SST, G=AirTemp, B=MarineFog, A=Instability)
+  uniform sampler2D uFoamBufferTex; // 512x512 Ping-Pong Persistent Foam & Wake Advection Buffer!
+  uniform sampler2D uSeabedColorTex;// Pre-ocean rendered seabed color buffer for shallow refraction!
+  uniform sampler2D uSeabedDepthTex;// Pre-ocean hardware DepthTexture for exact water column thickness!
+
+  uniform mat4 uInvProj;
+  uniform vec2 uResolution;
+  uniform float uFoamSpanM;
 
   uniform vec3 uFocusDir;
-  uniform vec3 uFocusEast;        // STATIC geographic East tangent at uFocusDir (NEVER rotates with wind!)
-  uniform vec3 uFocusNorth;       // STATIC geographic North tangent at uFocusDir (ZERO circular spinning!)
-  uniform vec2 uCascadeOff1;      // Incrementally integrated UV advection offsets on CPU!
+  uniform vec3 uFocusEast;
+  uniform vec3 uFocusNorth;
+  uniform vec2 uCascadeOff1;
   uniform vec2 uCascadeOff2;
   uniform vec2 uCascadeOff3;
   uniform vec2 uFoamOff;
@@ -322,6 +372,38 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     );
   }
 
+  // Reconstruct linear eye-space depth from hardware depth buffer
+  float linearizeSeabedDepth(vec2 screenUV, float rawDepth) {
+    vec4 clip = vec4(screenUV * 2.0 - 1.0, rawDepth * 2.0 - 1.0, 1.0);
+    vec4 viewP = uInvProj * clip;
+    return -viewP.z / max(viewP.w, 0.00001);
+  }
+
+  // Dual-layer animated underwater sunlight caustics pattern
+  float sampleCaustics(vec2 posM, float t) {
+    vec2 p1 = posM * 0.24 + vec2(t * 0.22, -t * 0.16);
+    vec2 p2 = posM * 0.31 + vec2(-t * 0.18, t * 0.25);
+    float c1 = abs(noise3(vec3(p1, t * 0.32)) * 2.0 - 1.0);
+    float c2 = abs(noise3(vec3(p2, -t * 0.28)) * 2.0 - 1.0);
+    float net = pow(clamp(1.0 - min(c1, c2), 0.0, 1.0), 4.2);
+    return net;
+  }
+
+  // Subtle expanding concentric raindrop micro-rings on close water during heavy rain squalls!
+  vec2 rainRingSlope(vec2 posM, float t) {
+    vec2 cell = floor(posM * 1.15);
+    vec2 f = fract(posM * 1.15) - 0.5;
+    float h = fract(sin(dot(cell, vec2(127.1, 311.7))) * 43758.5453);
+    float phase = fract(t * 1.65 + h * 7.3);
+    vec2 off = (vec2(fract(h * 17.3), fract(h * 31.7)) - 0.5) * 0.45;
+    vec2 d = f - off;
+    float r = length(d);
+    float ringR = phase * 0.46;
+    float env = exp(-pow((r - ringR) / 0.055, 2.0)) * (1.0 - phase);
+    float wave = sin((r - ringR) * 38.0) * env;
+    return (d / max(r, 0.001)) * wave * 0.14;
+  }
+
   float computeFootprintVariance(vec3 worldPos) {
     vec3 ddx = dFdx(worldPos);
     vec3 ddy = dFdy(worldPos);
@@ -354,30 +436,28 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     float dist = length(toCam);
     vec3 V = toCam / max(dist, 0.001);
 
-    // Sample LIVE localized planetary weather map at THIS exact pixel on the globe!
-    vec4 wx = texture2D(uWeatherTex, dirToEquirectUV(U));
+    vec2 eqUV = dirToEquirectUV(U);
+    vec4 wx = texture2D(uWeatherTex, eqUV);
+    vec4 th = texture2D(uThermalTex, eqUV);
     float localCloudCov = wx.r;
     float localPrecip = wx.b;
     float texWindMs = wx.a * 24.0;
+    float sstNorm = th.r; // 0 = icy 0°C, 0.5 = 15°C, 0.8 = 25°C
 
-    // Blend exact focus wind nearby with per-pixel planetary weather wind farther away (and from orbit!)
     float angFromFocus = acos(clamp(dot(U, uFocusDir), -1.0, 1.0));
     float localWindMs = mix(uFocusWindMs, texWindMs, smoothstep(0.06, 0.28, angFromFocus));
 
-    // STATIC geographic tangent basis at uFocusDir -> ZERO turntable circular spinning when wind turns!
     vec3 geoEast = normalize(uFocusEast - dot(uFocusEast, U) * U + vec3(0.0001));
     vec3 geoNorth = normalize(cross(U, geoEast));
-
     vec3 wDir = normalize(uWindDir3D - dot(uWindDir3D, U) * U + vec3(0.0001));
 
     float windFactor = clamp(localWindMs / 15.0, 0.0, 1.65);
     float orbitBlend = smoothstep(320.0, 1350.0, uCamAltitude);
 
-    // STATIC meter-scale East/North tangent coordinates relative to uFocusDir (NEVER rotates with wind!)
+    // STATIC meter-scale East/North coordinates relative to uFocusDir (100% spin-free!)
     vec3 relPos = vWorldPos - uFocusDir * PLANET_R;
     vec2 seaCoord = vec2(dot(relPos, uFocusEast), dot(relPos, uFocusNorth));
 
-    // Macro-scale non-uniformity (wave-group sets & sailing wind gusts) using static coordinates + integrated offset
     vec2 advMeters = uFoamOff * 26.0;
     float waveGroupMask = smoothstep(0.24, 0.80, noise3(vec3((seaCoord - advMeters * 0.45) * 0.0075, uTime * 0.015)));
     float gustPatch = smoothstep(0.26, 0.78, noise3(vec3((seaCoord - advMeters * 0.72) * 0.015, -uTime * 0.022)));
@@ -393,8 +473,7 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     float troughSlickMod = mix(0.36, 1.12, crestExposure * windwardFace);
 
     // =========================================================================
-    // 1. 3-Cascade Mipmapped Spectral Wave Normal Mapping (100% Spin-Free!)
-    //    Offsets uCascadeOff1/2/3 integrate smoothly along wind vector every frame!
+    // 1. 3-Cascade Mipmapped Normals + "Rain Killing the Chop" Capillary Damping!
     // =========================================================================
     vec2 uv1 = warpedSeaCoord * (1.0 / 41.0) - uCascadeOff1;
     mat2 rot2 = mat2(0.883, -0.469, 0.469, 0.883);
@@ -407,7 +486,6 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     vec4 s3 = texture2D(uNormalMap, uv3);
 
     vec2 g1 = (s1.xy * 2.0 - 1.0);
-    // Inverse-rotate the tangent slopes back into static (geoEast, geoNorth) space!
     mat2 invRot2 = mat2(0.883, 0.469, -0.469, 0.883);
     mat2 invRot3 = mat2(0.799, -0.602, 0.602, 0.799);
     vec2 g2 = invRot2 * (s2.xy * 2.0 - 1.0);
@@ -420,9 +498,14 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
                        * (0.68 + 0.50 * gustPatch)
                        * (0.76 + 0.38 * waveGroupMask);
 
-    // Subtle rain-impact dimpling in heavy storm precipitation!
-    float rainDimple = localPrecip * smoothstep(0.35, 0.85, localPrecip) * nearW * 0.12;
-    vec2 combinedSlope = (g1 * 0.36 * midW + g2 * 0.34 * midW * (0.6 + 0.4 * troughSlickMod) + g3 * (0.34 * nearW * troughSlickMod + rainDimple)) * max(windNormGain, rainDimple * 2.0);
+    // Real marine effect: heavy rain flattens high-frequency capillary ripples ("rain killing the chop")!
+    float rainKill = smoothstep(0.32, 0.88, localPrecip);
+    float capillaryDamp = mix(1.0, 0.28, rainKill);
+    vec2 rainMicro = (rainKill > 0.04 && dist < 55.0)
+      ? (rainRingSlope(seaCoord, uTime) + rainRingSlope(seaCoord * 1.4 + 17.3, uTime * 1.15)) * rainKill * (1.0 - smoothstep(18.0, 55.0, dist))
+      : vec2(0.0);
+
+    vec2 combinedSlope = (g1 * 0.36 * midW + g2 * 0.34 * midW * (0.6 + 0.4 * troughSlickMod) * mix(1.0, 0.72, rainKill) + g3 * 0.34 * nearW * troughSlickMod * capillaryDamp) * windNormGain + rainMicro;
     float detailHeight = (s1.a * 0.5 + s2.a * 0.32 + s3.a * 0.18) - 0.5;
 
     vec3 N = normalize(vWorldNormal + geoEast * combinedSlope.x + geoNorth * combinedSlope.y);
@@ -431,7 +514,7 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     }
 
     // =========================================================================
-    // 2. Per-Point Planetary 24h Lighting + True Localized Weather Cloud Shadows!
+    // 2. Per-Point Planetary 24h Lighting + Localized Weather Cloud Shadows
     // =========================================================================
     float sunElev = dot(U, uSunDir);
     float daylight = smoothstep(-0.10, 0.24, sunElev);
@@ -439,7 +522,6 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     float moonElev = dot(U, uMoonDir);
     float moonVis = smoothstep(-0.04, 0.22, moonElev) * (0.35 + 0.65 * uMoonPhase) * (1.0 - daylight * 0.85);
 
-    // Per-pixel sunlit clarity under Highs vs dark ominous gloom underneath Storm Fronts!
     float localStormDark = clamp(localCloudCov * 0.65 + localPrecip * 0.45, 0.0, 0.94);
     float cloudDirect = 1.0 - localStormDark * 0.72;
     vec3 sunCol = mix(vec3(1.0, 0.38, 0.14), vec3(1.0, 0.96, 0.90), smoothstep(-0.02, 0.36, sunElev))
@@ -457,7 +539,6 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
 
     vec3 ambientSky = mix(vec3(0.024, 0.040, 0.072), localZenith * 0.56 + localHorizon * 0.44, daylight) + moonCol * 0.20;
 
-    // Fine moving cloud-patch shadows modulated by the localized weather map!
     float zonalRate = mix(-0.32, 1.05, smoothstep(0.14, 0.56, abs(U.y)));
     float cs = cos(-uCloudSpin * zonalRate);
     float sn = sin(-uCloudSpin * zonalRate);
@@ -468,11 +549,13 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     float cloudShadow = 1.0 - clamp(patchShadow * (0.34 + 0.46 * localCloudCov) + localPrecip * 0.28, 0.0, 0.82);
 
     // =========================================================================
-    // 3. Physical Baltic Sea Body Absorption + Rich Backlit Subsurface Scattering
+    // 3. Baltic Sea Body Absorption + Seabed Refraction + Underwater Caustics + SSS!
     // =========================================================================
     float depthM = max(vDepth, 0.0);
-    vec3 shallowSand = vec3(0.10, 0.22, 0.19);
-    vec3 midBaltic   = vec3(0.016, 0.088, 0.112);
+    // Subtle SST water color cue: cold upwelling Baltic water looks crisp dark steel-blue; warm summer shallows glow turquoise!
+    float warmWaterT = smoothstep(0.20, 0.62, sstNorm);
+    vec3 shallowSand = mix(vec3(0.07, 0.16, 0.17), vec3(0.11, 0.24, 0.20), warmWaterT);
+    vec3 midBaltic   = mix(vec3(0.012, 0.066, 0.098), vec3(0.018, 0.094, 0.116), warmWaterT);
     vec3 deepBaltic  = vec3(0.005, 0.024, 0.048);
     float shelfT = 1.0 - exp(-depthM * 0.08);
     float deepT = 1.0 - exp(-depthM * 0.015);
@@ -483,12 +566,42 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     float NdotL = max(dot(N, uSunDir), 0.0);
     vec3 bodyLit = waterBody * troughAO * (ambientSky * 0.92 + sunCol * (0.10 + 0.20 * NdotL) * cloudShadow + moonCol * 0.24);
 
-    float crestThin = smoothstep(0.10, 1.90, vWaveHeight + detailHeight * 0.8 + (1.0 - vJacobian) * 0.9);
+    // Shallow-Water Seabed Refraction & Animated Sunlight Caustics (< 13m)!
+    if (depthM < 13.5 && orbitBlend < 0.65) {
+      vec2 screenUV = gl_FragCoord.xy / max(uResolution, vec2(1.0));
+      float rawBedZ = texture2D(uSeabedDepthTex, screenUV).r;
+      if (rawBedZ < 0.9999) {
+        float bedLinZ = linearizeSeabedDepth(screenUV, rawBedZ);
+        float waterThickness = max(0.0, bedLinZ - vViewDepth);
+        if (waterThickness > 0.02 && waterThickness < 18.0) {
+          // Perturb screen UV by surface wave slope for crisp Snell seabed refraction!
+          float shallowFade = 1.0 - smoothstep(2.0, 13.0, waterThickness);
+          vec2 refractShift = clamp(combinedSlope * 0.024 * shallowFade, vec2(-0.032), vec2(0.032));
+          vec2 refUV = clamp(screenUV + refractShift, vec2(0.002), vec2(0.998));
+          // Safety check: only use refracted UV if that pixel is also underwater behind the wave!
+          float refBedZ = linearizeSeabedDepth(refUV, texture2D(uSeabedDepthTex, refUV).r);
+          vec2 safeUV = (refBedZ > vViewDepth + 0.02) ? refUV : screenUV;
+          float safeThick = max(0.05, (refBedZ > vViewDepth + 0.02 ? refBedZ : bedLinZ) - vViewDepth);
+
+          vec3 bedCol = texture2D(uSeabedColorTex, safeUV).rgb;
+          // Project animated sunlight caustics onto the shallow sandy/rocky seabed!
+          float caust = sampleCaustics(seaCoord + combinedSlope * 2.5, uTime) * smoothstep(-0.02, 0.30, sunElev) * cloudShadow * shallowFade;
+          bedCol += sunCol * caust * vec3(0.45, 0.62, 0.58) * 0.68;
+
+          // Physical Beer-Lambert RGB underwater light absorption
+          vec3 waterTrans = exp(-safeThick * vec3(0.38, 0.14, 0.11));
+          bodyLit = mix(bodyLit, bedCol * waterTrans + bodyLit * (vec3(1.0) - waterTrans), (1.0 - orbitBlend) * 0.88);
+        }
+      }
+    }
+
+    // Subsurface Scattering + Aerated Emerald Translucency inside Curling H/d>0.78 Shore Plungers!
+    float crestThin = smoothstep(0.10, 1.90, vWaveHeight + detailHeight * 0.8 + (1.0 - vJacobian) * 0.9 + vPlungeBreaker * 1.1);
     vec3 sssHalf = normalize(uSunDir + N * 0.45);
     float backSSS = pow(clamp(dot(V, -sssHalf), 0.0, 1.0), 3.6);
     float wrapSSS = pow(clamp(dot(N, V), 0.0, 1.0), 1.4) * smoothstep(-0.05, 0.45, sunElev) * 0.28;
-    vec3 sssTint = mix(vec3(0.025, 0.32, 0.28), vec3(0.08, 0.50, 0.42), 1.0 - deepT * 0.55);
-    vec3 sss = sssTint * (backSSS * 1.45 + wrapSSS) * crestThin * (sunCol * cloudShadow + ambientSky * 0.32) * (1.0 - orbitBlend);
+    vec3 sssTint = mix(vec3(0.025, 0.32, 0.28), vec3(0.10, 0.56, 0.46), clamp((1.0 - deepT * 0.55) + vPlungeBreaker * 0.45, 0.0, 1.0));
+    vec3 sss = sssTint * (backSSS * 1.45 + wrapSSS + vPlungeBreaker * 0.55) * crestThin * (sunCol * cloudShadow + ambientSky * 0.34) * (1.0 - orbitBlend);
 
     // =========================================================================
     // 4. Schlick Fresnel Reflection + Bruneton Footprint-Anti-Aliased Specular BRDF
@@ -506,7 +619,8 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
 
     vec3 color = mix(bodyLit + sss, skyRefl, fresnel);
 
-    float specRoughSharp = clamp(mix(0.032, 0.13, clamp(windFactor * 0.6, 0.0, 1.0)) + sqrt(footprintVar) * 0.48 + orbitBlend * 0.18, 0.025, 0.48);
+    // Rain-damped capillary slick slightly sharpens broad specular while muting micro-glints
+    float specRoughSharp = clamp(mix(0.032, 0.13, clamp(windFactor * 0.6, 0.0, 1.0)) * mix(1.0, 0.82, rainKill) + sqrt(footprintVar) * 0.48 + orbitBlend * 0.18, 0.025, 0.48);
     float specRoughBroad = clamp(mix(0.20, 0.38, clamp(windFactor * 0.65, 0.0, 1.0)) + orbitBlend * 0.14, 0.18, 0.55);
 
     float sunSpec = ggxSpec(N, V, uSunDir, specRoughSharp) * 0.65 + ggxSpec(N, V, uSunDir, specRoughBroad) * 0.09;
@@ -517,7 +631,7 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     color += moonCol * moonSpec * (1.0 - orbitBlend) * 1.4;
 
     // =========================================================================
-    // 5. Lacy Cellular Worley Whitecaps + Langmuir Streaks + Sailboat Kelvin Wake!
+    // 5. Persistent Ping-Pong Foam & Wake Buffer + Lacy Worley Whitecaps + Plunging Breakers!
     // =========================================================================
     if (orbitBlend < 0.82) {
       vec3 fCoarse = texture2D(uFoamMap, seaCoord * (1.0 / 26.0) - uFoamOff * 0.65).rgb;
@@ -526,6 +640,18 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
       float foamBody = fCoarse.r * 0.58 + fFine.r * 0.42;
       float foamLace = fCoarse.g * 0.45 + fFine.g * 0.55;
       float foamBubbles = fFine.b;
+
+      // Sample Persistent Ping-Pong GPU Foam & Wake Buffer (lingers 15-30s and drifts downwind!)
+      vec2 bufUV = seaCoord / uFoamSpanM + 0.5;
+      float persistentFresh = 0.0;
+      float persistentLingering = 0.0;
+      if (bufUV.x > 0.02 && bufUV.x < 0.98 && bufUV.y > 0.02 && bufUV.y < 0.98) {
+        vec3 pFoam = texture2D(uFoamBufferTex, bufUV).rgb;
+        float bufEdge = smoothstep(0.02, 0.10, bufUV.x) * smoothstep(0.98, 0.90, bufUV.x)
+                      * smoothstep(0.02, 0.10, bufUV.y) * smoothstep(0.98, 0.90, bufUV.y);
+        persistentFresh = clamp(pFoam.r * (0.55 + 0.65 * foamBody), 0.0, 1.0) * bufEdge;
+        persistentLingering = clamp(pFoam.g * (0.42 + 0.88 * foamLace), 0.0, 0.85) * bufEdge;
+      }
 
       float windFoamEnable = smoothstep(4.5, 16.5, localWindMs) * (0.55 + 0.65 * waveGroupMask);
       float crestFold = smoothstep(0.84, 0.22, vJacobian);
@@ -537,52 +663,53 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
       float lacySkirt = smoothstep(0.46, 0.80, breakSignal * 0.74 + foamLace * 0.50) * foamLace * windFoamEnable * 0.62;
       float whitecap = max(denseCore, lacySkirt);
 
-      // Irregular organic Langmuir foam streaks using static coordinates (never spin!)
+      // Organic Langmuir windrows
       float langmuirEnable = smoothstep(9.5, 21.5, localWindMs);
       vec2 streakUV = warpedSeaCoord * (1.0 / 48.0) - uFoamOff * 0.35;
       float streakCell = texture2D(uFoamMap, streakUV).g;
       float streakCluster = smoothstep(0.38, 0.80, waveGroupMask * 0.65 + gustPatch * 0.55);
       float streakMask = smoothstep(0.64, 0.91, streakCell * 0.78 + foamLace * 0.32) * streakCluster * langmuirEnable * 0.36;
 
+      // Refracted shoreline surf + TRUE H/d > 0.78 Plunging Breaker Curling Foam Lip!
       float shoreZone = (1.0 - smoothstep(0.2, 11.0, depthM)) * smoothstep(-45.0, 2.0, vCoastSdf);
       float surfPulse = 0.5 + 0.5 * sin((-vCoastSdf) * 0.26 + uTime * 1.7 + fCoarse.r * 2.5);
       float shoreFoam = shoreZone * (0.40 + 0.60 * surfPulse * surfPulse) * smoothstep(0.16, 0.58, foamBody + 0.26);
+      float plungeLipFoam = vPlungeBreaker * smoothstep(0.12, 0.62, foamBody * 0.65 + foamBubbles * 0.55 + 0.28);
 
       float splashFoam = vImpulseFoam * smoothstep(0.14, 0.56, foamLace * 0.65 + foamBubbles * 0.55) * 0.95;
 
+      // Instant crisp sailboat bow/hull collar (lingering wake tail comes from persistent GPU buffer!)
       float boatWake = 0.0;
       vec3 relBoat = vWorldPos - uBoatPos;
       float boatDist = length(relBoat);
-      if (boatDist < 42.0) {
+      if (boatDist < 16.0) {
         vec3 boatFwd = normalize(uBoatFwd);
         vec3 boatRight = normalize(cross(boatFwd, U));
         float along = dot(relBoat, boatFwd);
         float across = abs(dot(relBoat, boatRight));
-
-        float hullRing = exp(-pow((boatDist - 2.6) / 1.4, 2.0)) * 0.65;
-        float bowWave = exp(-pow((along - 3.6) / 1.8, 2.0) - pow(across / 1.9, 2.0)) * clamp(uBoatSpeedMs / 2.2, 0.2, 1.0);
-        float behind = clamp(-along - 2.0, 0.0, 36.0);
-        float speedF = smoothstep(0.4, 3.2, uBoatSpeedMs);
-        if (along < -1.5 && speedF > 0.02) {
-          float kelvinHalfW = 1.2 + behind * 0.34;
-          float vArm = exp(-pow((across - kelvinHalfW) / (0.85 + behind * 0.045), 2.0));
-          float centerTrail = exp(-pow(across / (1.05 + behind * 0.06), 2.0)) * 0.72;
-          float fadeTail = exp(-behind * 0.075);
-          float wakePattern = (vArm + centerTrail) * fadeTail * speedF;
-          boatWake = max(hullRing, max(bowWave, wakePattern * (0.45 + 0.85 * foamLace)));
-        } else {
-          boatWake = max(hullRing, bowWave) * (0.5 + 0.7 * foamBubbles);
-        }
+        float hullRing = exp(-pow((boatDist - 2.6) / 1.3, 2.0)) * 0.68;
+        float bowWave = exp(-pow((along - 3.6) / 1.7, 2.0) - pow(across / 1.8, 2.0)) * clamp(uBoatSpeedMs / 2.2, 0.2, 1.0);
+        boatWake = max(hullRing, bowWave) * (0.55 + 0.65 * foamBubbles);
       }
 
       float buoyDist = length(vWorldPos - uBuoyPos);
-      float buoyFoam = exp(-pow((buoyDist - 1.65) / 0.75, 2.0)) * (0.45 + 0.55 * foamBubbles) * 0.75;
+      float buoyFoam = exp(-pow((buoyDist - 1.65) / 0.75, 2.0)) * (0.45 + 0.55 * foamBubbles) * 0.72;
 
-      float totalFoam = clamp((max(max(whitecap, streakMask), max(shoreFoam, max(splashFoam, max(boatWake, buoyFoam))))) * (1.0 - orbitBlend), 0.0, 0.96);
+      float combinedFoam = max(
+        max(max(whitecap, streakMask), max(persistentFresh, persistentLingering)),
+        max(max(shoreFoam, plungeLipFoam), max(splashFoam, max(boatWake, buoyFoam)))
+      );
+      float totalFoam = clamp(combinedFoam * (1.0 - orbitBlend), 0.0, 0.96);
       totalFoam *= 1.0 - smoothstep(260.0, 1300.0, dist) * 0.62;
 
       float foamSun = 0.55 + 0.45 * NdotL;
-      vec3 foamCol = vec3(0.88, 0.92, 0.95) * (ambientSky * 0.95 + sunCol * (0.44 * foamSun * cloudShadow) + moonCol * 0.45 + vec3(0.06));
+      // Lingering underwater bubble-carpet foam has a cool turquoise-white tint; fresh breaking crests are bright white!
+      vec3 freshFoamTint = vec3(0.90, 0.94, 0.97);
+      vec3 bubbleFoamTint = vec3(0.66, 0.84, 0.88);
+      float isFresh = clamp(max(whitecap, max(persistentFresh, plungeLipFoam)) / max(combinedFoam, 0.01), 0.0, 1.0);
+      vec3 foamAlbedo = mix(bubbleFoamTint, freshFoamTint, isFresh);
+
+      vec3 foamCol = foamAlbedo * (ambientSky * 0.95 + sunCol * (0.44 * foamSun * cloudShadow) + moonCol * 0.45 + vec3(0.06));
       color = mix(color, foamCol, totalFoam);
     }
 
@@ -620,6 +747,13 @@ export function createOceanSystem(geoTexture: THREE.DataTexture, _sim: SeaSimula
       uNormalMap: { value: textures.normalMap },
       uFoamMap: { value: textures.foamMap },
       uWeatherTex: { value: null },
+      uThermalTex: { value: null },
+      uFoamBufferTex: { value: null },
+      uSeabedColorTex: { value: null },
+      uSeabedDepthTex: { value: null },
+      uInvProj: { value: new THREE.Matrix4() },
+      uResolution: { value: new THREE.Vector2(1280, 720) },
+      uFoamSpanM: { value: 320.0 },
       uFocusDir: { value: new THREE.Vector3(0, 0.45, 0.89) },
       uFocusEast: { value: new THREE.Vector3(1, 0, 0) },
       uFocusNorth: { value: new THREE.Vector3(0, 1, 0) },
@@ -649,7 +783,6 @@ export function createOceanSystem(geoTexture: THREE.DataTexture, _sim: SeaSimula
   const upAxis = new THREE.Vector3(0, 1, 0);
   const camDir = new THREE.Vector3();
 
-  // Incrementally integrated UV advection offsets in static (East, North) space -> ZERO circular spinning!
   let prevFocus = { x: 0, y: 0.45, z: 0.89 };
   let hasPrevFocus = false;
   let off1E = 0, off1N = 0;
@@ -660,8 +793,21 @@ export function createOceanSystem(geoTexture: THREE.DataTexture, _sim: SeaSimula
   return {
     mesh,
     material,
-    update(simInst, cameraPos, weatherTex, cloudSpinRad, dt) {
-      camDir.copy(cameraPos).normalize();
+    update(
+      simInst,
+      camera,
+      weatherTex,
+      thermalTex,
+      foamBufferTex,
+      foamSpanM,
+      seabedColorTex,
+      seabedDepthTex,
+      bufWidth,
+      bufHeight,
+      cloudSpinRad,
+      dt
+    ) {
+      camDir.copy(camera.position).normalize();
       mesh.quaternion.setFromUnitVectors(upAxis, camDir);
 
       const u = material.uniforms;
@@ -691,7 +837,6 @@ export function createOceanSystem(geoTexture: THREE.DataTexture, _sim: SeaSimula
 
       const f = getTangentFrame(simInst.focusDir);
 
-      // Compensate offsets smoothly when focusDir moves across the globe so ripples stay world-anchored!
       if (hasPrevFocus) {
         const dFocus = {
           x: simInst.focusDir.x - prevFocus.x,
@@ -714,7 +859,6 @@ export function createOceanSystem(geoTexture: THREE.DataTexture, _sim: SeaSimula
       prevFocus = { x: simInst.focusDir.x, y: simInst.focusDir.y, z: simInst.focusDir.z };
       hasPrevFocus = true;
 
-      // Incrementally integrate UV ripple advection along wind direction (NEVER rotates coordinates!)
       const wDirE = Math.sin(wind.toRad);
       const wDirN = Math.cos(wind.toRad);
       const driftBase = 0.72 + 0.16 * wind.speedMs;
@@ -730,8 +874,16 @@ export function createOceanSystem(geoTexture: THREE.DataTexture, _sim: SeaSimula
       foamE = (foamE + wDirE * foamSpd * safeDt) % 100.0;
       foamN = (foamN + wDirN * foamSpd * safeDt) % 100.0;
 
-      const alt = Math.max(0.5, cameraPos.length() - PLANET_RADIUS);
+      const alt = Math.max(0.5, camera.position.length() - PLANET_RADIUS);
       u.uWeatherTex.value = weatherTex;
+      u.uThermalTex.value = thermalTex;
+      u.uFoamBufferTex.value = foamBufferTex;
+      u.uFoamSpanM.value = foamSpanM;
+      u.uSeabedColorTex.value = seabedColorTex;
+      u.uSeabedDepthTex.value = seabedDepthTex;
+      u.uInvProj.value.copy(camera.projectionMatrixInverse);
+      u.uResolution.value.set(bufWidth, bufHeight);
+
       u.uFocusDir.value.set(simInst.focusDir.x, simInst.focusDir.y, simInst.focusDir.z);
       u.uFocusEast.value.set(f.east.x, f.east.y, f.east.z);
       u.uFocusNorth.value.set(f.north.x, f.north.y, f.north.z);
