@@ -409,6 +409,27 @@ export function createOverlaySystem(sim: SeaSimulation): OverlaySystem {
   sprayPoints.frustumCulled = false;
   group.add(sprayPoints);
 
+  // --- 8. Dynamic 3D Slanted Falling Rain Squall Streaks (active inside rain curtains!) ---
+  const RAIN_COUNT = 280;
+  const rainOffsets = new Float32Array(RAIN_COUNT * 3); // local (east, up, north) offsets around focus
+  for (let i = 0; i < RAIN_COUNT; i++) {
+    rainOffsets[i * 3 + 0] = (Math.random() - 0.5) * 90;
+    rainOffsets[i * 3 + 1] = Math.random() * 48;
+    rainOffsets[i * 3 + 2] = (Math.random() - 0.5) * 90;
+  }
+  const rainPos = new Float32Array(RAIN_COUNT * 6);
+  const rainGeo = new THREE.BufferGeometry();
+  rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPos, 3));
+  const rainMat = new THREE.LineBasicMaterial({
+    color: 0xc8dff0,
+    transparent: true,
+    opacity: 0.0,
+    depthWrite: false,
+  });
+  const rainLines = new THREE.LineSegments(rainGeo, rainMat);
+  rainLines.frustumCulled = false;
+  group.add(rainLines);
+
   const dummy = new THREE.Object3D();
 
   return {
@@ -650,6 +671,61 @@ export function createOverlaySystem(sim: SeaSimulation): OverlaySystem {
           sArr[i * 3 + 2] = p.dir.z * R;
         }
         sAttr.needsUpdate = true;
+      }
+
+      // --- 8. Dynamic 3D Slanted Rain Squall Streaks ---
+      const localWx = simInst.sampleLocalWeatherAtDir(simInst.focusDir);
+      const rainStr = clamp((localWx.precipitation - 0.28) / 0.62, 0, 1);
+      rainLines.visible = rainStr > 0.02 && camAlt < 135;
+      if (rainLines.visible) {
+        rainMat.opacity = rainStr * (0.18 + 0.34 * atmo.daylight);
+        const rAttr = rainGeo.getAttribute('position') as THREE.BufferAttribute;
+        const rArr = rAttr.array as Float32Array;
+        const fallSpeed = 19.0 + rainStr * 8.0;
+        const wE = localWind.vx * 0.42;
+        const wN = -localWind.vz * 0.42;
+        const streakLenT = 0.065;
+        const baseR = PLANET_RADIUS + Math.max(2.0, camAlt - 18.0);
+        const cx = simInst.focusDir.x * baseR;
+        const cy = simInst.focusDir.y * baseR;
+        const cz = simInst.focusDir.z * baseR;
+
+        for (let i = 0; i < RAIN_COUNT; i++) {
+          let lx = rainOffsets[i * 3 + 0] + wE * safeDt;
+          let ly = rainOffsets[i * 3 + 1] - fallSpeed * safeDt;
+          let lz = rainOffsets[i * 3 + 2] + wN * safeDt;
+
+          if (ly < -18) {
+            ly = 34 + Math.random() * 14;
+            lx = (Math.random() - 0.5) * 90;
+            lz = (Math.random() - 0.5) * 90;
+          }
+          if (lx > 45) lx -= 90;
+          if (lx < -45) lx += 90;
+          if (lz > 45) lz -= 90;
+          if (lz < -45) lz += 90;
+
+          rainOffsets[i * 3 + 0] = lx;
+          rainOffsets[i * 3 + 1] = ly;
+          rainOffsets[i * 3 + 2] = lz;
+
+          const px = cx + focusFrame.east.x * lx + focusFrame.up.x * ly + focusFrame.north.x * lz;
+          const py = cy + focusFrame.east.y * lx + focusFrame.up.y * ly + focusFrame.north.y * lz;
+          const pz = cz + focusFrame.east.z * lx + focusFrame.up.z * ly + focusFrame.north.z * lz;
+
+          const tailX = px - (focusFrame.east.x * wE - focusFrame.up.x * fallSpeed + focusFrame.north.x * wN) * streakLenT;
+          const tailY = py - (focusFrame.east.y * wE - focusFrame.up.y * fallSpeed + focusFrame.north.y * wN) * streakLenT;
+          const tailZ = pz - (focusFrame.east.z * wE - focusFrame.up.z * fallSpeed + focusFrame.north.z * wN) * streakLenT;
+
+          const bi = i * 6;
+          rArr[bi + 0] = px;
+          rArr[bi + 1] = py;
+          rArr[bi + 2] = pz;
+          rArr[bi + 3] = tailX;
+          rArr[bi + 4] = tailY;
+          rArr[bi + 5] = tailZ;
+        }
+        rAttr.needsUpdate = true;
       }
     },
   };

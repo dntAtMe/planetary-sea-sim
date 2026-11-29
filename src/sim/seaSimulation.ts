@@ -1,5 +1,7 @@
 import { BalticGeography, BALTIC_PRESETS } from './balticGeography';
 import { LocalWeatherSample, PlanetaryPressureField } from './pressureField';
+import { PlanetaryTemperatureField, ThermalSample } from './temperatureField';
+import { SphericalSwellGrid, SwellGridSample } from './swellGrid';
 import { AtmosphereEngine } from './atmosphereEngine';
 import { WindEngine } from './windEngine';
 import { OceanWaveEngine } from './oceanWaveEngine';
@@ -34,15 +36,20 @@ const MAX_PROBES = 6;
 
 /**
  * Unified Miniature Baltic Planet Sea Simulation Engine (100% renderer-independent).
- * Operates seamlessly on the 3D spherical globe (radius = PLANET_RADIUS = 2600m) with
- * localized cyclones, cold/warm fronts, calm anticyclones, 48 fixed-azimuth JONSWAP waves,
- * and 6-DOF vessel/buoy dynamics.
+ * Combines:
+ *  - Localized Cyclones ('L'), Cold/Warm Fronts, Rain Squalls & Calm Highs ('H')
+ *  - Air-Sea Thermodynamics: SST, Air Temp, Dew Point, Ekman Coastal Upwelling, MABL Stability & Advection Sea Fog
+ *  - 64x32 Spherical Swell Energy Propagation Grid (distant storm groundswell crossing basins!)
+ *  - 48 Fixed-Azimuth JONSWAP Waves with Wave-Current Steepening & H/d > 0.78 Breaking Shore Plungers
+ *  - 6-DOF Test Sailboat Hull, ODAS Buoy, Floating Drifters & Fixed Multi-Point World Probes
  */
 export class SeaSimulation {
   public readonly geography: BalticGeography;
   public readonly pressure: PlanetaryPressureField;
+  public readonly temperature: PlanetaryTemperatureField;
   public readonly atmosphere: AtmosphereEngine;
   public readonly wind: WindEngine;
+  public readonly swellGrid: SphericalSwellGrid;
   public readonly ocean: OceanWaveEngine;
   public readonly buoy: BuoyPhysics;
   public readonly testHull: TestHullPhysics;
@@ -74,9 +81,11 @@ export class SeaSimulation {
 
     this.geography = new BalticGeography();
     this.pressure = new PlanetaryPressureField(this.geography);
+    this.temperature = new PlanetaryTemperatureField(this.geography);
     this.atmosphere = new AtmosphereEngine();
-    this.wind = new WindEngine(this.geography, this.pressure);
-    this.ocean = new OceanWaveEngine(this.geography, this.wind);
+    this.wind = new WindEngine(this.geography, this.pressure, this.temperature);
+    this.swellGrid = new SphericalSwellGrid(this.geography, this.wind, 0);
+    this.ocean = new OceanWaveEngine(this.geography, this.wind, this.swellGrid);
     this.buoy = new BuoyPhysics(this.geography, this.ocean, this.wind);
     this.testHull = new TestHullPhysics(this.geography, this.ocean, this.wind);
     this.drifters = new DriftBuoySystem(this.geography, this.ocean, this.wind);
@@ -106,6 +115,13 @@ export class SeaSimulation {
       this.config.cloudCover,
       this.config.localizedWeather
     );
+    this.temperature.forceRefresh(
+      this.simTimeSec,
+      this.config.dayOfYear,
+      this.atmosphere.state.sunDir,
+      this.pressure,
+      this.config.localizedWeather
+    );
     this.wind.update(
       this.simTimeSec,
       this.config.windSpeedKnots,
@@ -113,7 +129,8 @@ export class SeaSimulation {
       this.config.dynamicWeather,
       this.config.localizedWeather,
       this.atmosphere.state.sunDir,
-      this.config.cloudCover
+      this.config.cloudCover,
+      this.config.dayOfYear
     );
     this.ocean.snapToState(this.focusDir, this.config.windSpeedKnots, this.config.windFromDeg);
 
@@ -129,7 +146,7 @@ export class SeaSimulation {
     this.testHull.placeAt(offsetDir(5, 18), (325 * Math.PI) / 180, this.simTimeSec);
   }
 
-  /** Spawns a localized Cyclone & Cold Front right onto the current focus area (rest of planet stays varied!) */
+  /** Spawns a localized Cyclone & Cold Front right onto the current focus area */
   public spawnStormHere(intensity = 1.0): void {
     this.config.localizedWeather = true;
     this.pressure.spawnStormFrontAt(this.focusDir, intensity);
@@ -139,6 +156,14 @@ export class SeaSimulation {
       this.config.cloudCover,
       true
     );
+    this.temperature.forceRefresh(
+      this.simTimeSec,
+      this.config.dayOfYear,
+      this.atmosphere.state.sunDir,
+      this.pressure,
+      true
+    );
+    this.swellGrid.refreshWindField(this.wind, this.simTimeSec);
   }
 
   /** Spawns a crystal-clear Calm High-Pressure Anticyclone right over the current focus area */
@@ -151,9 +176,16 @@ export class SeaSimulation {
       this.config.cloudCover,
       true
     );
+    this.temperature.forceRefresh(
+      this.simTimeSec,
+      this.config.dayOfYear,
+      this.atmosphere.state.sunDir,
+      this.pressure,
+      true
+    );
   }
 
-  /** Positions a breezy frontal edge over the current focus area (targetKnots ~ 11..34) */
+  /** Positions a breezy frontal edge over the current focus area */
   public spawnBreezeHere(targetKnots: number): void {
     this.config.localizedWeather = true;
     this.pressure.spawnSailingFrontEdgeAt(this.focusDir, targetKnots);
@@ -163,11 +195,25 @@ export class SeaSimulation {
       this.config.cloudCover,
       true
     );
+    this.temperature.forceRefresh(
+      this.simTimeSec,
+      this.config.dayOfYear,
+      this.atmosphere.state.sunDir,
+      this.pressure,
+      true
+    );
   }
 
-  /** Jumps camera/vessel directly into the nearest active Storm Front ('L') or Calm High ('H') on the planet! */
+  /** Jumps camera/vessel directly into the nearest active Storm Front ('L') or Calm High ('H') */
   public jumpToWeatherZone(type: 'L' | 'H'): { lat: number; lon: number } {
     const ll = this.pressure.getBestZoneLatLon(type, this.focusDir);
+    this.teleportToLatLon(ll.lat, ll.lon);
+    return dirToLatLon(this.focusDir);
+  }
+
+  /** Jumps camera/vessel directly to the strongest active coastal Ekman upwelling Sea-Fog Bank! */
+  public jumpToFogBank(): { lat: number; lon: number } {
+    const ll = this.temperature.getBestFogBankLatLon(this.focusDir);
     this.teleportToLatLon(ll.lat, ll.lon);
     return dirToLatLon(this.focusDir);
   }
@@ -199,7 +245,6 @@ export class SeaSimulation {
   public triggerCrossSea(): void {
     const nextDir = this.ocean.triggerCrossSeaShift(this.config.windFromDeg);
     this.config.windFromDeg = Math.round(nextDir);
-    // In localized mode, also shift the local front/cyclone slightly to induce an authentic crossing front!
     if (this.config.localizedWeather) {
       const c = this.pressure.centers[0];
       c.lon = ((c.lon + 26 + 180) % 360) - 180;
@@ -216,7 +261,6 @@ export class SeaSimulation {
       this.config.timeHours = (this.config.timeHours + (safeDt * this.config.timeScale) / 3600) % 24;
     }
 
-    // Compute local weather coverage at focusDir so local sky & directional sunlight match local clouds!
     const focusWx = this.sampleLocalWeatherAtDir(this.focusDir);
     const localCloudForLight = this.config.localizedWeather ? focusWx.cloudCoverage : this.config.cloudCover;
 
@@ -237,6 +281,15 @@ export class SeaSimulation {
       this.config.localizedWeather
     );
 
+    this.temperature.step(
+      safeDt,
+      this.simTimeSec,
+      this.config.dayOfYear,
+      this.atmosphere.state.sunDir,
+      this.pressure,
+      this.config.localizedWeather
+    );
+
     this.wind.update(
       this.simTimeSec,
       this.config.windSpeedKnots,
@@ -244,9 +297,11 @@ export class SeaSimulation {
       this.config.dynamicWeather,
       this.config.localizedWeather,
       this.atmosphere.state.sunDir,
-      this.config.cloudCover
+      this.config.cloudCover,
+      this.config.dayOfYear
     );
 
+    this.swellGrid.step(safeDt, this.wind, this.simTimeSec, this.config.timeScale);
     this.ocean.step(safeDt, this.focusDir, this.simTimeSec, this.config.waveScale);
     this.buoy.step(safeDt, this.simTimeSec);
     this.testHull.step(safeDt, this.simTimeSec);
@@ -264,6 +319,23 @@ export class SeaSimulation {
       this.config.cloudCover,
       this.config.localizedWeather
     );
+  }
+
+  public sampleThermalAtDir(dir: Vec3): ThermalSample {
+    const wx = this.sampleLocalWeatherAtDir(dir);
+    return this.temperature.sampleAtDir(
+      dir,
+      this.config.dayOfYear,
+      this.atmosphere.state.sunDir,
+      wx,
+      this.simTimeSec,
+      this.pressure,
+      this.config.localizedWeather
+    );
+  }
+
+  public sampleSwellAtDir(dir: Vec3): SwellGridSample {
+    return this.swellGrid.sampleAtDir(dir);
   }
 
   public getFocusLatLon(): LatLon {

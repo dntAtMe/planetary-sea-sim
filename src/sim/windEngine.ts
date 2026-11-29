@@ -1,8 +1,9 @@
 import { BalticGeography } from './balticGeography';
 import { PlanetaryPressureField } from './pressureField';
+import { PlanetaryTemperatureField } from './temperatureField';
 import { Vec3, WindSample } from './types';
 import { clamp, fbm2D, normalizeAngleDeg, smoothstep } from './noise';
-import { PLANET_RADIUS, dot3, getTangentFrame, normalize3 } from './planetMath';
+import { PLANET_RADIUS, getTangentFrame, normalize3 } from './planetMath';
 
 const KNOTS_TO_MS = 0.514444;
 const MS_TO_KNOTS = 1 / KNOTS_TO_MS;
@@ -36,31 +37,42 @@ export function classifyBeaufort(knots: number): { force: number; label: string 
 
 /**
  * Physically structured Spherical Marine Wind Engine:
- * - In `localizedWeather` mode (default), wind everywhere on the planet emerges directly from
- *   real Planetary Pressure Systems (Cyclones 'L', Cold Front squalls, Anticyclones 'H',
- *   Coriolis + marine friction cross-isobar flow, and coastal thermal sea-breezes).
- *   -> A 44 kt Cold Front storm and a 3 kt glassy Calm High coexist simultaneously on the globe!
- * - In Global Uniform mode, user wind speed & direction act as a planetary forcing with gusts.
- * - Includes storm-scaled squall turbulence, logarithmic mast wind shear & island lee shadows.
+ * - Localized Cyclones ('L'), Cold/Warm Fronts, Calm Highs ('H') with Coriolis + friction inflow
+ * - Leading Rain-Squall Gust Fronts: sharp downdraft outflow boost + 20-30° wind veer ahead of rain curtains!
+ * - Air-Sea Monin-Obukhov Thermal Stability: cold coastal upwelling inversions dampen gusts & decouple wind;
+ *   cold-air outbreaks over warm water intensify convective gustiness!
+ * - Real Temperature-Driven Coastal Sea-Breeze / Land-Breeze fronts from T_land - T_sst
+ * - Logarithmic vertical mast wind shear & topographic island lee shadows.
  */
 export class WindEngine {
   private geography: BalticGeography;
   public readonly pressure: PlanetaryPressureField;
+  private temperature?: PlanetaryTemperatureField;
 
   public baseSpeedKnots = 18;
   public baseFromDeg = 245;
   public dynamicWeather = true;
   public localizedWeather = true;
   public cloudCover = 0.44;
+  public dayOfYear = 172;
   public sunDir: Vec3 = { x: 0.4, y: 0.5, z: 0.7 };
 
   public currentSynopticFromDeg = 245;
   private synopticShiftDeg = 0;
   private synopticSpeedFactor = 1.0;
 
-  constructor(geography: BalticGeography, pressure: PlanetaryPressureField) {
+  constructor(
+    geography: BalticGeography,
+    pressure: PlanetaryPressureField,
+    temperature?: PlanetaryTemperatureField
+  ) {
     this.geography = geography;
     this.pressure = pressure;
+    this.temperature = temperature;
+  }
+
+  public attachTemperatureField(temperature: PlanetaryTemperatureField): void {
+    this.temperature = temperature;
   }
 
   public update(
@@ -70,7 +82,8 @@ export class WindEngine {
     dynamicWeather: boolean,
     localizedWeather: boolean,
     sunDir: Vec3,
-    cloudCover = 0.44
+    cloudCover = 0.44,
+    dayOfYear = 172
   ): void {
     this.baseSpeedKnots = baseSpeedKnots;
     this.baseFromDeg = normalizeAngleDeg(baseFromDeg);
@@ -78,6 +91,7 @@ export class WindEngine {
     this.localizedWeather = localizedWeather;
     this.sunDir = sunDir;
     this.cloudCover = cloudCover;
+    this.dayOfYear = dayOfYear;
 
     if (dynamicWeather) {
       const storminess =
@@ -140,7 +154,11 @@ export class WindEngine {
   }
 
   /**
-   * Sample true 3D marine wind at any point on the miniature planet.
+   * Sample true 3D marine wind at any point on the miniature planet, including:
+   * - Synoptic pressure gradient + Coriolis + cross-isobar friction
+   * - Rain-squall leading downdraft gusts & 20-30° wind veer
+   * - Air-sea Monin-Obukhov thermal stability (cold upwelling inversion vs convective cold air)
+   * - Temperature-driven coastal sea-breeze / land-breeze fronts
    */
   public sampleWindAtDir(dir: Vec3, altitudeM: number, simTimeSec: number): WindSample {
     const u = normalize3(dir);
@@ -153,49 +171,78 @@ export class WindEngine {
     let vE = 0;
     let vS = 0;
     let localStorminess = 0;
-    let localCloudCov = this.cloudCover;
+    let squallVeerRad = 0;
+    let downdraftMs = 0;
+
+    const pSample = this.pressure.sampleAtDir(
+      u,
+      this.sunDir,
+      simTimeSec,
+      0,
+      this.cloudCover,
+      this.localizedWeather
+    );
 
     if (this.localizedWeather) {
-      // TRUE LOCALIZED PLANETARY WEATHER:
-      // Wind emerges directly from local Cyclones ('L'), Cold Fronts, and Calm Highs ('H')!
-      const pSample = this.pressure.sampleAtDir(
-        u,
-        this.sunDir,
-        simTimeSec,
-        0,
-        this.cloudCover,
-        true
-      );
-      localCloudCov = pSample.cloudCoverage;
-
-      // Subtle intensity scaling from slider (centered at 18kt = 1.0x) so calm Highs stay calm
-      // while user can gently dial overall planetary wind vigor up/down!
       const vigor = clamp(0.65 + (this.baseSpeedKnots / 18.0) * 0.35, 0.55, 1.50);
       vE = pSample.windEastMs * vigor;
       vS = pSample.windSouthMs * vigor;
 
-      // Very gentle synoptic trade/westerly drift (~12% influence only outside High cores)
       const pSpeed = Math.hypot(vE, vS);
       const highCalmDamp = smoothstep(1024, 1014, pSample.pressureHpa);
       const driftMs = Math.min(2.6, this.baseSpeedKnots * KNOTS_TO_MS * 0.14) * highCalmDamp;
       vE += Math.sin(meanToRad) * driftMs;
       vS += -Math.cos(meanToRad) * driftMs;
 
-      localStorminess = clamp((pSpeed - 7.5) / 14.0, 0, 1) * 0.72 + pSample.coldFrontStrength * 0.45;
+      squallVeerRad = pSample.gustFrontVeerRad;
+      downdraftMs = pSample.downdraftGustMs;
+      localStorminess =
+        clamp((pSpeed - 7.5) / 14.0, 0, 1) * 0.72 +
+        pSample.coldFrontStrength * 0.45 +
+        pSample.squallIntensity * 0.32;
     } else {
-      // GLOBAL UNIFORM OVERRIDE MODE
       const userMs = Math.max(0, this.baseSpeedKnots * KNOTS_TO_MS * this.synopticSpeedFactor);
       vE = Math.sin(meanToRad) * userMs;
       vS = -Math.cos(meanToRad) * userMs;
       localStorminess = clamp((this.baseSpeedKnots - 14) / 28, 0, 1);
     }
 
+    // Air-Sea Thermal Stability & Temperature-Driven Sea-Breeze Fronts
+    let stabilityWind = 1.0;
+    let stabilityGust = 1.0;
+    let thermalBreezeE = 0;
+    let thermalBreezeS = 0;
+    if (this.temperature && this.dynamicWeather) {
+      const th = this.temperature.sampleAtDir(
+        u,
+        this.dayOfYear,
+        this.sunDir,
+        pSample,
+        simTimeSec,
+        this.pressure,
+        this.localizedWeather
+      );
+      stabilityWind = th.stabilityWindFactor;
+      stabilityGust = th.stabilityGustFactor;
+      thermalBreezeE = th.seaBreezeE;
+      thermalBreezeS = th.seaBreezeS;
+    }
+
+    // Apply leading rain-squall downdraft outflow boost along flow direction + 20-30° veer!
+    const preMag = Math.hypot(vE, vS);
+    if (downdraftMs > 0.1 && preMag > 0.2) {
+      const boost = (preMag + downdraftMs) / preMag;
+      vE *= boost;
+      vS *= boost;
+    }
+
     const baseSpeedMs = Math.hypot(vE, vS);
-    const storminess = clamp(localStorminess, 0, 1.1);
+    const storminess = clamp(localStorminess, 0, 1.15);
 
     // Advected mesoscale gust fronts, squall cells & turbulent direction shifts
+    // Modulated by Monin-Obukhov thermal stability (calm inversion over cold upwelling vs convective over warm water!)
     let gustFactor = 1.0;
-    let localShiftRad = 0;
+    let localShiftRad = squallVeerRad;
     if (baseSpeedMs > 0.25) {
       const adv = simTimeSec * 0.018 * (0.6 + 0.4 * storminess);
       const gx = u.x * 8.5 - adv;
@@ -206,11 +253,15 @@ export class WindEngine {
       const shiftNoise = fbm2D(gz * 0.85 - 11.4, gx * 0.85 + gy * 0.9 + 7.2, 3);
       const microTurb = fbm2D(gx * 2.4 + simTimeSec * 0.11, gz * 2.4 - simTimeSec * 0.08, 2);
 
-      const gustAmp = (this.dynamicWeather ? 0.20 : 0.06) + storminess * 0.24;
-      gustFactor = clamp(1.0 + gustNoise * gustAmp + microTurb * storminess * 0.16, 0.48, 1.62);
+      const gustAmp = ((this.dynamicWeather ? 0.20 : 0.06) + storminess * 0.24) * stabilityGust;
+      gustFactor = clamp(
+        1.0 + gustNoise * gustAmp + microTurb * storminess * 0.16 * stabilityGust,
+        0.48,
+        1.68
+      );
 
-      const maxLocalShiftDeg = (this.dynamicWeather ? 11 : 4) + storminess * 22;
-      localShiftRad = (shiftNoise * 0.75 + microTurb * 0.35) * maxLocalShiftDeg * DEG2RAD;
+      const maxLocalShiftDeg = ((this.dynamicWeather ? 11 : 4) + storminess * 22) * stabilityGust;
+      localShiftRad += (shiftNoise * 0.75 + microTurb * 0.35) * maxLocalShiftDeg * DEG2RAD;
     }
 
     const cS = Math.cos(localShiftRad);
@@ -226,21 +277,14 @@ export class WindEngine {
     const zClamped = Math.max(0.35, Math.min(altitudeM, 900));
     const altitudeFactor = clamp(Math.log(zClamped / z0) / Math.log(10.0 / z0), 0.55, 1.85);
 
-    vE = rotE * gustFactor * leeFactor * altitudeFactor;
-    vS = rotS * gustFactor * leeFactor * altitudeFactor;
+    vE = rotE * gustFactor * leeFactor * altitudeFactor * stabilityWind;
+    vS = rotS * gustFactor * leeFactor * altitudeFactor * stabilityWind;
 
-    // Warm/Cold Thermal Coastal Sea-Breeze / Land-Breeze (strongest on sunny clear coasts!)
-    const localSolar = dot3(u, this.sunDir);
-    const thermal = clamp(localSolar * 1.35 - 0.15, -1, 1) * (1.0 - localCloudCov * 0.72);
-    if (this.dynamicWeather && Math.abs(thermal) > 0.05) {
-      const geo = this.geography.sampleDir(u);
-      const coastalBand = 1.0 - smoothstep(15, 240, Math.abs(geo.coastSdf));
-      if (coastalBand > 0.01) {
-        const { nE, nS } = this.geography.sampleCoastNormalLocal(u);
-        const breezeMs = thermal * 2.8 * coastalBand * Math.min(altitudeFactor, 1.2);
-        vE += nE * breezeMs;
-        vS += nS * breezeMs;
-      }
+    // Add real Temperature-Driven Coastal Sea-Breeze / Land-Breeze (from T_land - T_sst!)
+    if (this.dynamicWeather) {
+      const altScale = Math.min(altitudeFactor, 1.2);
+      vE += thermalBreezeE * altScale;
+      vS += thermalBreezeS * altScale;
     }
 
     const totalSpeedMs = Math.hypot(vE, vS);

@@ -45,6 +45,12 @@ export interface LocalWeatherSample {
   coldFrontStrength: number;
   /** Warm front shield strength [0..1] */
   warmFrontStrength: number;
+  /** Intense localized rain-squall cell intensity [0..1] (drives 3D rain streaks, visibility drop & capillary chop damping!) */
+  squallIntensity: number;
+  /** Leading squall gust-front wind veer angle in radians (~20-30 deg ahead of rain wall!) */
+  gustFrontVeerRad: number;
+  /** Sharp convective downdraft outflow gust boost (m/s) */
+  downdraftGustMs: number;
   /** Human-readable local weather regime */
   regimeLabel: string;
 }
@@ -439,6 +445,9 @@ export class PlanetaryPressureField {
     highSubsidence: number;
     squallE: number;
     squallS: number;
+    squallIntensity: number;
+    gustFrontVeerRad: number;
+    downdraftGustMs: number;
   } {
     if (!localizedWeather) {
       // Uniform global mode if user explicitly turns off Localized Fronts
@@ -452,6 +461,9 @@ export class PlanetaryPressureField {
         highSubsidence: 0,
         squallE: 0,
         squallS: 0,
+        squallIntensity: storminess * 0.65,
+        gustFrontVeerRad: 0,
+        downdraftGustMs: 0,
       };
     }
 
@@ -472,6 +484,9 @@ export class PlanetaryPressureField {
     let highSubsidence = 0.0;
     let squallE = 0.0;
     let squallS = 0.0;
+    let squallIntensityMax = 0.0;
+    let gustFrontVeerRad = 0.0;
+    let downdraftGustMs = 0.0;
 
     for (let i = 0; i < this.centers.length; i++) {
       const c = this.centers[i];
@@ -506,10 +521,24 @@ export class PlanetaryPressureField {
 
       // 2. Sharp Trailing Cold Front Arc (towering Cumulonimbus squall line!)
       const coldAz = h > 0 ? (196 + r * 68) * DEG2RAD : (344 - r * 68) * DEG2RAD;
-      const dColdAng = Math.abs(angleDiffRad(ang, coldAz));
-      const dColdArc = r * dColdAng;
+      const signedColdDiff = angleDiffRad(ang, coldAz);
+      const dColdArc = r * Math.abs(signedColdDiff);
       const coldLenMask = smoothstep(0.04, 0.14, r) * (1.0 - smoothstep(0.50, 0.76, r));
       const coldFront = Math.exp(-Math.pow(dColdArc / 0.082, 2.0)) * coldLenMask * str;
+
+      // Moving convective rain squall cells pulsing along the Cold Front & inner Comma Head!
+      const cellWave = 0.52 + 0.48 * Math.sin(r * 24.0 - simTimeSec * 0.085 + c.frontPhase * 3.0);
+      const squallCell = clamp((coldFront * (0.65 + 0.55 * cellWave) + commaHead * 0.58 * cellWave), 0, 1.15);
+      squallIntensityMax = Math.max(squallIntensityMax, clamp(squallCell, 0, 1));
+
+      // Leading Gust-Front Edge right AHEAD of the advancing Cold Front rain wall:
+      // triggers sharp downdraft gust + 20-30° wind veer (CW in N. Hemi, CCW in S. Hemi)!
+      const aheadDist = r * (-signedColdDiff * h); // positive just ahead (east/equatorward) of cold front
+      const gustBand = Math.exp(-Math.pow((aheadDist - 0.048) / 0.036, 2.0)) * coldLenMask * str * (0.55 + 0.45 * cellWave);
+      if (gustBand > 0.05) {
+        gustFrontVeerRad += gustBand * (26.0 * DEG2RAD) * h;
+        downdraftGustMs += gustBand * 5.2;
+      }
 
       // 3. Broad Warm Front Shield ahead/east of cyclone (thick layered Nimbostratus / Stratus!)
       const warmAz = h > 0 ? (102 + r * 42) * DEG2RAD : (78 - r * 42) * DEG2RAD;
@@ -524,28 +553,21 @@ export class PlanetaryPressureField {
       const dryLenMask = smoothstep(0.14, 0.24, r) * (1.0 - smoothstep(0.42, 0.62, r));
       const drySlot = Math.exp(-Math.pow(dDryArc / 0.11, 2.0)) * dryLenMask * clamp(str, 0, 1.1);
 
-      // Accumulate coverage, cloud morphology type & precipitation!
       const headCov = commaHead * 0.88;
       const coldCov = coldFront * 0.94;
       const warmCov = warmFront * 0.72;
 
       cov += headCov + coldCov + warmCov - drySlot * 0.52;
-
-      // Blend cloud types physically:
-      //   Cold Front -> 0.96 (towering cumulonimbus storm wall!)
-      //   Comma Head -> 0.78 (deep nimbostratus + embedded convective towers!)
-      //   Warm Front -> 0.24 (wide flat layered stratus / nimbostratus!)
       typeNum += coldCov * 0.96 + headCov * 0.78 + warmCov * 0.24;
       typeDen += coldCov + headCov + warmCov;
 
-      precip += coldFront * 0.92 + commaHead * 0.68 + warmFront * 0.42 - drySlot * 0.4;
+      precip += coldFront * (0.72 + 0.36 * cellWave) + commaHead * 0.68 + warmFront * 0.42 - drySlot * 0.4;
       coldFrontMax = Math.max(coldFrontMax, coldFront);
       warmFrontMax = Math.max(warmFrontMax, warmFront);
 
-      // Sharp Cold-Front squall surge pushing perpendicular-forward across the advancing cold front!
       if (coldFront > 0.12) {
         const pushAz = coldAz - h * (Math.PI * 0.42);
-        const sqSpeed = coldFront * 8.5 * str;
+        const sqSpeed = coldFront * (7.8 + 3.2 * cellWave) * str;
         squallE += Math.sin(pushAz) * sqSpeed;
         squallS += -Math.cos(pushAz) * sqSpeed;
       }
@@ -573,6 +595,9 @@ export class PlanetaryPressureField {
       highSubsidence: clamp(highSubsidence, 0, 1),
       squallE,
       squallS,
+      squallIntensity: clamp(squallIntensityMax * smoothstep(0.45, 0.78, finalCov), 0, 1),
+      gustFrontVeerRad: clamp(gustFrontVeerRad, -0.6, 0.6),
+      downdraftGustMs: clamp(downdraftGustMs, 0, 8.5),
     };
   }
 
@@ -668,6 +693,9 @@ export class PlanetaryPressureField {
       precipitation: front.precip,
       coldFrontStrength: front.coldFront,
       warmFrontStrength: front.warmFront,
+      squallIntensity: front.squallIntensity,
+      gustFrontVeerRad: front.gustFrontVeerRad,
+      downdraftGustMs: front.downdraftGustMs,
       regimeLabel,
     };
   }
