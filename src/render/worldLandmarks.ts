@@ -449,9 +449,9 @@ function addSkylineCluster(
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
     const mat = mats[Math.floor(rng() * mats.length)];
-    // Embed foundation 6m below local anchor so sloped terrain never exposes bottom faces
-    const totalH = b.h + 6.0;
-    addBox(parent, b.w, totalH, b.d, b.x, -6.0, b.z, mat);
+    // Embed foundation 24m below local anchor so sloped coastal beaches never expose bottom faces
+    const totalH = b.h + 24.0;
+    addBox(parent, b.w, totalH, b.d, b.x, -24.0, b.z, mat);
     if (b.roofStyle === 'step' || (!b.roofStyle && b.h > 16 && rng() > 0.45)) {
       addBox(parent, b.w * 0.62, b.h * 0.16, b.d * 0.62, b.x, b.h, b.z, roofMat);
     } else if (b.roofStyle === 'gable') {
@@ -1608,8 +1608,8 @@ export function createWorldLandmarksSystem(sim: SeaSimulation): WorldLandmarksSy
     const cityRoot = new THREE.Group();
     cityRoot.name = `Landmark_${def.id}`;
 
-    // Embed 1.5m below terrain elevation so foundations never float on coastal hills
-    const anchorR = PLANET_RADIUS + Math.max(2.0, anchored.elevation) - 1.5;
+    // Anchor coastal landmarks firmly at waterfront elevation so cities hug the shoreline with zero hovering!
+    const anchorR = PLANET_RADIUS + Math.max(1.0, Math.min(anchored.elevation, 12.0)) - 2.2;
     cityRoot.position.set(
       anchored.dir.x * anchorR,
       anchored.dir.y * anchorR,

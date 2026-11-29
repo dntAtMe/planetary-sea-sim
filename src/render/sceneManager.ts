@@ -173,8 +173,8 @@ export class SceneManager {
 
     this.foamBuffer = createFoamAdvectionBuffer();
 
-    this.sunLight = new THREE.DirectionalLight(0xfff4e0, 2.2);
-    this.hemiLight = new THREE.HemisphereLight(0x7ab4e8, 0x122634, 0.85);
+    this.sunLight = new THREE.DirectionalLight(0xfff4e0, 2.35);
+    this.hemiLight = new THREE.HemisphereLight(0x8ec5f5, 0x243b4d, 1.25);
     this.scene.add(this.sunLight, this.hemiLight);
 
     this.spaceSky = createSpaceSkySystem();
