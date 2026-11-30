@@ -11,6 +11,7 @@ export interface OceanSystem {
     sim: SeaSimulation,
     camera: THREE.PerspectiveCamera,
     weatherTex: THREE.DataTexture,
+    extraWeatherTex: THREE.DataTexture,
     thermalTex: THREE.DataTexture,
     foamBufferTex: THREE.Texture,
     foamSpanM: number,
@@ -309,8 +310,10 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
 
   uniform sampler2D uNormalMap;     // 256px periodic 96-mode spectral wave normal + height map
   uniform sampler2D uFoamMap;       // 256px periodic Worley cellular lacy foam + bubble-web map
-  uniform sampler2D uWeatherTex;    // 128x64 Nubis Weather Map (R=cov, G=type, B=precip, A=windNorm)
-  uniform sampler2D uThermalTex;    // 128x64 Thermal Map (R=SST, G=AirTemp, B=MarineFog, A=Instability)
+  uniform sampler2D uWeatherTex;      // 128x64 Nubis Weather Map (R=cov, G=type, B=precip, A=windNorm)
+  uniform sampler2D uExtraWeatherTex; // 128x64 Extra Weather Map (R=cape, G=snowFraction, B=shelfCloud, A=occluded)
+  uniform sampler2D uThermalTex;      // 128x64 Thermal Map (R=SST, G=AirTemp, B=MarineFog, A=Instability)
+  uniform float uLightningFlash;      // Live thunderstorm flash intensity near focusDir!
   uniform sampler2D uFoamBufferTex; // 512x512 Ping-Pong Persistent Foam & Wake Advection Buffer!
   uniform sampler2D uSeabedColorTex;// Pre-ocean rendered seabed color buffer for shallow refraction!
   uniform sampler2D uSeabedDepthTex;// Pre-ocean hardware DepthTexture for exact water column thickness!
@@ -438,9 +441,11 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
 
     vec2 eqUV = dirToEquirectUV(U);
     vec4 wx = texture2D(uWeatherTex, eqUV);
+    vec4 ex = texture2D(uExtraWeatherTex, eqUV);
     vec4 th = texture2D(uThermalTex, eqUV);
     float localCloudCov = wx.r;
     float localPrecip = wx.b;
+    float localSnow = ex.g;
     float texWindMs = wx.a * 24.0;
     float sstNorm = th.r; // 0 = icy 0°C, 0.5 = 15°C, 0.8 = 25°C
 
@@ -498,8 +503,9 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
                        * (0.68 + 0.50 * gustPatch)
                        * (0.76 + 0.38 * waveGroupMask);
 
-    // Real marine effect: heavy rain flattens high-frequency capillary ripples ("rain killing the chop")!
-    float rainKill = smoothstep(0.32, 0.88, localPrecip);
+    // Real marine effect: LIQUID rain flattens high-frequency capillary ripples ("rain killing the chop");
+    // frozen snow falls gently without creating liquid raindrop splash craters!
+    float rainKill = smoothstep(0.32, 0.88, localPrecip) * (1.0 - localSnow);
     float capillaryDamp = mix(1.0, 0.28, rainKill);
     vec2 rainMicro = (rainKill > 0.04 && dist < 55.0)
       ? (rainRingSlope(seaCoord, uTime) + rainRingSlope(seaCoord * 1.4 + 17.3, uTime * 1.15)) * rainKill * (1.0 - smoothstep(18.0, 55.0, dist))
@@ -630,6 +636,12 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     float moonSpec = ggxSpec(N, V, uMoonDir, specRoughSharp * 1.4) * 0.78;
     color += moonCol * moonSpec * (1.0 - orbitBlend) * 1.4;
 
+    // Electric Thunderstorm Lightning Specular & Crest Flash on the Ocean Surface!
+    if (uLightningFlash > 0.01 && orbitBlend < 0.75) {
+      vec3 flashSky = vec3(0.68, 0.84, 1.0) * uLightningFlash * (1.0 - orbitBlend);
+      color += flashSky * (0.28 + 1.15 * fresnel + 0.45 * max(dot(N, U), 0.0));
+    }
+
     // =========================================================================
     // 5. Persistent Ping-Pong Foam & Wake Buffer + Lacy Worley Whitecaps + Plunging Breakers!
     // =========================================================================
@@ -747,7 +759,9 @@ export function createOceanSystem(geoTexture: THREE.DataTexture, _sim: SeaSimula
       uNormalMap: { value: textures.normalMap },
       uFoamMap: { value: textures.foamMap },
       uWeatherTex: { value: null },
+      uExtraWeatherTex: { value: null },
       uThermalTex: { value: null },
+      uLightningFlash: { value: 0.0 },
       uFoamBufferTex: { value: null },
       uSeabedColorTex: { value: null },
       uSeabedDepthTex: { value: null },
@@ -797,6 +811,7 @@ export function createOceanSystem(geoTexture: THREE.DataTexture, _sim: SeaSimula
       simInst,
       camera,
       weatherTex,
+      extraWeatherTex,
       thermalTex,
       foamBufferTex,
       foamSpanM,
@@ -813,7 +828,7 @@ export function createOceanSystem(geoTexture: THREE.DataTexture, _sim: SeaSimula
       const u = material.uniforms;
       const atmo = simInst.getAtmosphere();
       const wind = simInst.sampleWindAtDir(simInst.focusDir, 10.0);
-      const safeDt = Math.min(dt, 0.08);
+      const safeDt = Math.max(0, Math.min(dt, 1.2));
 
       const wA = u.uWaveA.value as THREE.Vector4[];
       const wB = u.uWaveB.value as THREE.Vector4[];
@@ -876,7 +891,9 @@ export function createOceanSystem(geoTexture: THREE.DataTexture, _sim: SeaSimula
 
       const alt = Math.max(0.5, camera.position.length() - PLANET_RADIUS);
       u.uWeatherTex.value = weatherTex;
+      u.uExtraWeatherTex.value = extraWeatherTex;
       u.uThermalTex.value = thermalTex;
+      u.uLightningFlash.value = simInst.lightning.focusFlashIntensity;
       u.uFoamBufferTex.value = foamBufferTex;
       u.uFoamSpanM.value = foamSpanM;
       u.uSeabedColorTex.value = seabedColorTex;

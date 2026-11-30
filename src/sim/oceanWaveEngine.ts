@@ -359,8 +359,15 @@ export class OceanWaveEngine {
     this.packGpuBuffers(this.lastSimTimeSec);
   }
 
-  public step(dt: number, newFocusDir: Vec3, simTimeSec: number, waveScale: number): void {
-    const clampedDt = Math.min(dt, 0.08);
+  public step(
+    dt: number,
+    newFocusDir: Vec3,
+    simTimeSec: number,
+    waveScale: number,
+    envDtOverride?: number
+  ): void {
+    const phaseDt = Math.max(0, Math.min(dt, 1.2));
+    const envDt = envDtOverride !== undefined ? Math.max(0, Math.min(envDtOverride, 24.0)) : phaseDt;
     this.lastSimTimeSec = simTimeSec;
     this.waveScale = waveScale;
 
@@ -373,59 +380,62 @@ export class OceanWaveEngine {
     };
     this.focusDir = nextFocus;
 
-    // Sample the true local regional wind (which varies across cyclones, cold fronts & calm highs!)
-    const regionalWind = this.windEngine.sampleWindAtDir(nextFocus, 10.0, simTimeSec);
-    const synopticFromRad = regionalWind.fromDeg * DEG2RAD;
-    const synopticToRad = synopticFromRad + Math.PI;
-    const geo = this.geography.sampleDir(nextFocus);
-    const targetFetchM = this.geography.computeUpwindFetch(nextFocus, synopticFromRad);
-    const targetWindMs = Math.max(0.3, regionalWind.speedMs / Math.max(0.55, regionalWind.gustFactor));
+    if (envDt > 1e-6) {
+      // Sample the true local regional wind (which varies across cyclones, cold fronts & calm highs!)
+      const regionalWind = this.windEngine.sampleWindAtDir(nextFocus, 10.0, simTimeSec);
+      const synopticFromRad = regionalWind.fromDeg * DEG2RAD;
+      const synopticToRad = synopticFromRad + Math.PI;
+      const geo = this.geography.sampleDir(nextFocus);
+      const targetFetchM = this.geography.computeUpwindFetch(nextFocus, synopticFromRad);
+      const targetWindMs = Math.max(0.3, regionalWind.speedMs / Math.max(0.55, regionalWind.gustFactor));
 
-    const envAlpha = 1 - Math.exp(-clampedDt / 3.2);
-    this.effWindMs += (targetWindMs - this.effWindMs) * envAlpha;
-    this.effFetchM += (targetFetchM - this.effFetchM) * envAlpha;
-    this.effDepthM += (Math.max(3.5, geo.depth) - this.effDepthM) * envAlpha;
-    this.effWindToRad = synopticToRad;
+      const envAlpha = 1 - Math.exp(-envDt / 3.2);
+      this.effWindMs += (targetWindMs - this.effWindMs) * envAlpha;
+      this.effFetchM += (targetFetchM - this.effFetchM) * envAlpha;
+      this.effDepthM += (Math.max(3.5, geo.depth) - this.effDepthM) * envAlpha;
+      this.effWindToRad = synopticToRad;
 
-    const { targets, omegaP, alpha, gamma, stormBoost } = this.computeTargetBinEnergies(
-      this.effWindMs,
-      synopticToRad,
-      this.effFetchM,
-      this.effDepthM,
-      nextFocus
-    );
+      const { targets, omegaP, alpha, gamma, stormBoost } = this.computeTargetBinEnergies(
+        this.effWindMs,
+        synopticToRad,
+        this.effFetchM,
+        this.effDepthM,
+        nextFocus
+      );
 
-    // Physical Spectral Directional Energy Relaxation:
-    // Each FIXED-direction bin grows or decays independently -> ZERO circular spinning EVER!
-    for (let i = 0; i < WAVE_COUNT; i++) {
-      const bin = this.bins[i];
-      const curE = this.binEnergy[i];
-      const tgtE = targets[i];
-      const isGrowing = tgtE > curE;
+      // Physical Spectral Directional Energy Relaxation:
+      // Each FIXED-direction bin grows or decays independently -> ZERO circular spinning EVER!
+      for (let i = 0; i < WAVE_COUNT; i++) {
+        const bin = this.bins[i];
+        const curE = this.binEnergy[i];
+        const tgtE = targets[i];
+        const isGrowing = tgtE > curE;
 
-      // High-frequency chop responds in ~3.5s; long storm swells grow in ~11-16s and decay slowly over ~28-45s!
-      const tauGrow = clamp(10.5 / Math.pow(bin.omega, 1.25), 2.8, 16.0);
-      const tauDecay = clamp(24.0 / Math.pow(bin.omega, 1.20), 7.5, 44.0);
-      const tau = isGrowing ? tauGrow : tauDecay;
-      const a = 1 - Math.exp(-clampedDt / tau);
-      this.binEnergy[i] = curE + (tgtE - curE) * a;
+        const tauGrow = clamp(10.5 / Math.pow(bin.omega, 1.25), 2.8, 16.0);
+        const tauDecay = clamp(24.0 / Math.pow(bin.omega, 1.20), 7.5, 44.0);
+        const tau = isGrowing ? tauGrow : tauDecay;
+        const a = 1 - Math.exp(-envDt / tau);
+        this.binEnergy[i] = curE + (tgtE - curE) * a;
+      }
+
+      this.updateSpectrumChart(omegaP, alpha, gamma, stormBoost, waveScale);
+      this.updateComponentsFromEnergies(waveScale);
     }
 
-    this.updateSpectrumChart(omegaP, alpha, gamma, stormBoost, waveScale);
-    this.updateComponentsFromEnergies(waveScale);
-
-    // Advance phases strictly by (-omega * dt) + incremental focusDir shift (zero jitter, zero spinning!)
+    // Advance phases strictly by (-omega * phaseDt) + incremental focusDir shift (zero jitter, zero spinning!)
     const focusMoved = Math.hypot(dFocus.x, dFocus.y, dFocus.z) > 1e-8;
-    for (let i = 0; i < WAVE_COUNT; i++) {
-      const c = this.components[i];
-      let ph = this.localFocusPhases[i] - c.omega * clampedDt;
-      if (focusMoved) {
-        ph += c.k * PLANET_RADIUS * dot3(c.dir3D, dFocus);
+    if (phaseDt > 1e-6 || focusMoved) {
+      for (let i = 0; i < WAVE_COUNT; i++) {
+        const c = this.components[i];
+        let ph = this.localFocusPhases[i] - c.omega * phaseDt;
+        if (focusMoved) {
+          ph += c.k * PLANET_RADIUS * dot3(c.dir3D, dFocus);
+        }
+        ph = ph % TWO_PI;
+        if (ph < 0) ph += TWO_PI;
+        this.localFocusPhases[i] = ph;
+        c.phase = ph;
       }
-      ph = ph % TWO_PI;
-      if (ph < 0) ph += TWO_PI;
-      this.localFocusPhases[i] = ph;
-      c.phase = ph;
     }
 
     this.packGpuBuffers(simTimeSec);

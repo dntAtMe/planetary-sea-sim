@@ -431,6 +431,45 @@ export function createOverlaySystem(sim: SeaSimulation): OverlaySystem {
   rainLines.frustumCulled = false;
   group.add(rainLines);
 
+  // --- 9. Swirling 3D Winter Snow Squall Flakes (when airTempC < +1.5°C!) ---
+  const SNOW_COUNT = 340;
+  const snowOffsets = new Float32Array(SNOW_COUNT * 3);
+  for (let i = 0; i < SNOW_COUNT; i++) {
+    snowOffsets[i * 3 + 0] = (Math.random() - 0.5) * 90;
+    snowOffsets[i * 3 + 1] = Math.random() * 48;
+    snowOffsets[i * 3 + 2] = (Math.random() - 0.5) * 90;
+  }
+  const snowPos = new Float32Array(SNOW_COUNT * 3);
+  const snowGeo = new THREE.BufferGeometry();
+  snowGeo.setAttribute('position', new THREE.BufferAttribute(snowPos, 3));
+  const snowMat = new THREE.PointsMaterial({
+    color: 0xf4f8ff,
+    map: new THREE.CanvasTexture(spriteCanvas),
+    size: 0.72,
+    transparent: true,
+    opacity: 0.0,
+    depthWrite: false,
+  });
+  const snowPoints = new THREE.Points(snowGeo, snowMat);
+  snowPoints.frustumCulled = false;
+  group.add(snowPoints);
+
+  // --- 10. 3D Forked Cloud-to-Sea Lightning Bolts ---
+  const MAX_BOLT_SEGS = 128;
+  const boltPos = new Float32Array(MAX_BOLT_SEGS * 2 * 3);
+  const boltGeo = new THREE.BufferGeometry();
+  boltGeo.setAttribute('position', new THREE.BufferAttribute(boltPos, 3));
+  const boltMat = new THREE.LineBasicMaterial({
+    color: 0xe6f4ff,
+    transparent: true,
+    opacity: 0.95,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const boltLines = new THREE.LineSegments(boltGeo, boltMat);
+  boltLines.frustumCulled = false;
+  group.add(boltLines);
+
   const dummy = new THREE.Object3D();
 
   return {
@@ -674,22 +713,27 @@ export function createOverlaySystem(sim: SeaSimulation): OverlaySystem {
         sAttr.needsUpdate = true;
       }
 
-      // --- 8. Dynamic 3D Slanted Rain Squall Streaks ---
+      // --- 8. Dynamic 3D Slanted Rain Streaks & Swirling Snow Squalls (Temperature-Gated!) ---
       const localWx = simInst.sampleLocalWeatherAtDir(simInst.focusDir);
-      const rainStr = clamp((localWx.precipitation - 0.28) / 0.62, 0, 1);
-      rainLines.visible = rainStr > 0.02 && camAlt < 135;
+      const precipStr = clamp((localWx.precipitation - 0.25) / 0.62, 0, 1);
+      const snowFrac = localWx.snowFraction;
+      const rainStr = precipStr * (1.0 - snowFrac);
+      const snowStr = precipStr * snowFrac;
+
+      const baseR = PLANET_RADIUS + Math.max(2.0, camAlt - 18.0);
+      const cx = simInst.focusDir.x * baseR;
+      const cy = simInst.focusDir.y * baseR;
+      const cz = simInst.focusDir.z * baseR;
+
+      rainLines.visible = rainStr > 0.02 && camAlt < 140;
       if (rainLines.visible) {
-        rainMat.opacity = rainStr * (0.18 + 0.34 * atmo.daylight);
+        rainMat.opacity = rainStr * (0.20 + 0.36 * atmo.daylight);
         const rAttr = rainGeo.getAttribute('position') as THREE.BufferAttribute;
         const rArr = rAttr.array as Float32Array;
         const fallSpeed = 19.0 + rainStr * 8.0;
         const wE = localWind.vx * 0.42;
         const wN = -localWind.vz * 0.42;
         const streakLenT = 0.065;
-        const baseR = PLANET_RADIUS + Math.max(2.0, camAlt - 18.0);
-        const cx = simInst.focusDir.x * baseR;
-        const cy = simInst.focusDir.y * baseR;
-        const cz = simInst.focusDir.z * baseR;
 
         for (let i = 0; i < RAIN_COUNT; i++) {
           let lx = rainOffsets[i * 3 + 0] + wE * safeDt;
@@ -727,6 +771,110 @@ export function createOverlaySystem(sim: SeaSimulation): OverlaySystem {
           rArr[bi + 5] = tailZ;
         }
         rAttr.needsUpdate = true;
+      }
+
+      snowPoints.visible = snowStr > 0.02 && camAlt < 145;
+      if (snowPoints.visible) {
+        snowMat.opacity = snowStr * (0.48 + 0.42 * atmo.daylight);
+        const snAttr = snowGeo.getAttribute('position') as THREE.BufferAttribute;
+        const snArr = snAttr.array as Float32Array;
+        const snowFall = 3.2 + snowStr * 1.8;
+        const wE = localWind.vx * 0.55;
+        const wN = -localWind.vz * 0.55;
+        const t = simInst.simTimeSec;
+
+        for (let i = 0; i < SNOW_COUNT; i++) {
+          const flutterE = Math.sin(t * 2.1 + i * 1.7) * 1.6;
+          const flutterN = Math.cos(t * 1.8 + i * 2.3) * 1.6;
+          let lx = snowOffsets[i * 3 + 0] + (wE + flutterE) * safeDt;
+          let ly = snowOffsets[i * 3 + 1] - snowFall * safeDt;
+          let lz = snowOffsets[i * 3 + 2] + (wN + flutterN) * safeDt;
+
+          if (ly < -18) {
+            ly = 34 + Math.random() * 14;
+            lx = (Math.random() - 0.5) * 90;
+            lz = (Math.random() - 0.5) * 90;
+          }
+          if (lx > 45) lx -= 90;
+          if (lx < -45) lx += 90;
+          if (lz > 45) lz -= 90;
+          if (lz < -45) lz += 90;
+
+          snowOffsets[i * 3 + 0] = lx;
+          snowOffsets[i * 3 + 1] = ly;
+          snowOffsets[i * 3 + 2] = lz;
+
+          snArr[i * 3 + 0] = cx + focusFrame.east.x * lx + focusFrame.up.x * ly + focusFrame.north.x * lz;
+          snArr[i * 3 + 1] = cy + focusFrame.east.y * lx + focusFrame.up.y * ly + focusFrame.north.y * lz;
+          snArr[i * 3 + 2] = cz + focusFrame.east.z * lx + focusFrame.up.z * ly + focusFrame.north.z * lz;
+        }
+        snAttr.needsUpdate = true;
+      }
+
+      // --- 10. 3D Forked Cloud-to-Sea Lightning Bolts ---
+      const activeBolts = simInst.lightning.activeBolts;
+      let segCount = 0;
+      let peakBoltAlpha = 0;
+      const bAttr = boltGeo.getAttribute('position') as THREE.BufferAttribute;
+      const bArr = bAttr.array as Float32Array;
+
+      for (let bi = 0; bi < activeBolts.length; bi++) {
+        const bolt = activeBolts[bi];
+        if (!bolt.isCloudToSea) continue;
+        const liveI = simInst.lightning.getBoltLiveIntensity(bolt);
+        if (liveI < 0.06) continue;
+        peakBoltAlpha = Math.max(peakBoltAlpha, liveI);
+
+        const bf = getTangentFrame(bolt.dir);
+        const boltRng = mulberry32(Math.floor(bolt.seed * 100000) + bolt.id * 97);
+        const steps = 10;
+        let prevX = 0, prevY = 0, prevZ = 0;
+        let offE = 0, offN = 0;
+
+        for (let s = 0; s <= steps && segCount < MAX_BOLT_SEGS; s++) {
+          const frac = s / steps;
+          const alt = bolt.topAltM * (1 - frac) + bolt.baseAltM * frac;
+          if (s > 0 && s < steps) {
+            offE += (boltRng() - 0.5) * 14.0;
+            offN += (boltRng() - 0.5) * 14.0;
+          } else if (s === steps) {
+            offE *= 0.35;
+            offN *= 0.35;
+          }
+          const R = PLANET_RADIUS + alt;
+          const x = bolt.dir.x * R + bf.east.x * offE + bf.north.x * offN;
+          const y = bolt.dir.y * R + bf.east.y * offE + bf.north.y * offN;
+          const z = bolt.dir.z * R + bf.east.z * offE + bf.north.z * offN;
+
+          if (s > 0) {
+            const p = segCount * 6;
+            bArr[p + 0] = prevX; bArr[p + 1] = prevY; bArr[p + 2] = prevZ;
+            bArr[p + 3] = x;     bArr[p + 4] = y;     bArr[p + 5] = z;
+            segCount++;
+
+            // Side branch fork on mid-height segments
+            if (s >= 2 && s <= 6 && boltRng() > 0.45 && segCount + 2 < MAX_BOLT_SEGS) {
+              const fE = offE + (boltRng() - 0.5) * 24.0;
+              const fN = offN + (boltRng() - 0.5) * 24.0;
+              const fR = PLANET_RADIUS + Math.max(4, alt - 22 - boltRng() * 18);
+              const fx = bolt.dir.x * fR + bf.east.x * fE + bf.north.x * fN;
+              const fy = bolt.dir.y * fR + bf.east.y * fE + bf.north.y * fN;
+              const fz = bolt.dir.z * fR + bf.east.z * fE + bf.north.z * fN;
+              const fp = segCount * 6;
+              bArr[fp + 0] = x;  bArr[fp + 1] = y;  bArr[fp + 2] = z;
+              bArr[fp + 3] = fx; bArr[fp + 4] = fy; bArr[fp + 5] = fz;
+              segCount++;
+            }
+          }
+          prevX = x; prevY = y; prevZ = z;
+        }
+      }
+
+      boltLines.visible = segCount > 0 && camAlt < 1600;
+      if (boltLines.visible) {
+        boltMat.opacity = clamp(peakBoltAlpha * 1.15, 0.15, 1.0);
+        boltGeo.setDrawRange(0, segCount * 2);
+        bAttr.needsUpdate = true;
       }
     },
   };

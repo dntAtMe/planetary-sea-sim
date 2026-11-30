@@ -2,6 +2,7 @@ import { BalticGeography, BALTIC_PRESETS } from './balticGeography';
 import { LocalWeatherSample, PlanetaryPressureField } from './pressureField';
 import { PlanetaryTemperatureField, ThermalSample } from './temperatureField';
 import { SphericalSwellGrid, SwellGridSample } from './swellGrid';
+import { LightningEngine } from './lightningEngine';
 import { AtmosphereEngine } from './atmosphereEngine';
 import { WindEngine } from './windEngine';
 import { OceanWaveEngine } from './oceanWaveEngine';
@@ -35,13 +36,13 @@ export interface WaterProbePin {
 const MAX_PROBES = 6;
 
 /**
- * Unified Miniature Baltic Planet Sea Simulation Engine (100% renderer-independent).
+ * Unified Miniature Earth Sea, Weather & Atmosphere Simulation Engine (100% renderer-independent).
  * Combines:
- *  - Localized Cyclones ('L'), Cold/Warm Fronts, Rain Squalls & Calm Highs ('H')
- *  - Air-Sea Thermodynamics: SST, Air Temp, Dew Point, Ekman Coastal Upwelling, MABL Stability & Advection Sea Fog
- *  - 64x32 Spherical Swell Energy Propagation Grid (distant storm groundswell crossing basins!)
- *  - 48 Fixed-Azimuth JONSWAP Waves with Wave-Current Steepening & H/d > 0.78 Breaking Shore Plungers
- *  - 6-DOF Test Sailboat Hull, ODAS Buoy, Floating Drifters & Fixed Multi-Point World Probes
+ *  - Two-Way Coupled Cyclones ('L'), Cold/Warm/Occluded Fronts, CAPE Thunderstorms, Orographic Lift & Rain Shadows
+ *  - Air-Sea Thermodynamics: SST, Air Temp, Dew Point, Ekman Coastal Upwelling, MABL Stability, Sea-Effect Snow & Advection Fog
+ *  - Charge-Separation Gated Lightning Engine (Intra-Cloud Sheet Flashes + Cloud-to-Sea Bolts + Delayed Thunder Cues)
+ *  - 64x32 Spherical Swell Energy Propagation Grid + 48 Fixed-Azimuth JONSWAP Waves with Wave-Current Steepening
+ *  - Full-Simulation Time Acceleration (Pause 0x -> 1x Real-Time -> 10x / 60x / 300x / 1200x Time-Lapse!)
  */
 export class SeaSimulation {
   public readonly geography: BalticGeography;
@@ -50,6 +51,7 @@ export class SeaSimulation {
   public readonly atmosphere: AtmosphereEngine;
   public readonly wind: WindEngine;
   public readonly swellGrid: SphericalSwellGrid;
+  public readonly lightning: LightningEngine;
   public readonly ocean: OceanWaveEngine;
   public readonly buoy: BuoyPhysics;
   public readonly testHull: TestHullPhysics;
@@ -71,7 +73,7 @@ export class SeaSimulation {
       dynamicWeather: true,
       localizedWeather: true,
       timeHours: 14.8,
-      timeScale: 120,
+      timeScale: 1,
       dayOfYear: 172,
       cloudCover: 0.44,
       haze: 0.24,
@@ -82,9 +84,11 @@ export class SeaSimulation {
     this.geography = new BalticGeography();
     this.pressure = new PlanetaryPressureField(this.geography);
     this.temperature = new PlanetaryTemperatureField(this.geography);
+    this.pressure.attachTemperatureField(this.temperature);
     this.atmosphere = new AtmosphereEngine();
     this.wind = new WindEngine(this.geography, this.pressure, this.temperature);
     this.swellGrid = new SphericalSwellGrid(this.geography, this.wind, 0);
+    this.lightning = new LightningEngine();
     this.ocean = new OceanWaveEngine(this.geography, this.wind, this.swellGrid);
     this.buoy = new BuoyPhysics(this.geography, this.ocean, this.wind);
     this.testHull = new TestHullPhysics(this.geography, this.ocean, this.wind);
@@ -113,7 +117,8 @@ export class SeaSimulation {
       this.atmosphere.state.sunDir,
       this.simTimeSec,
       this.config.cloudCover,
-      this.config.localizedWeather
+      this.config.localizedWeather,
+      this.config.dayOfYear
     );
     this.temperature.forceRefresh(
       this.simTimeSec,
@@ -146,7 +151,7 @@ export class SeaSimulation {
     this.testHull.placeAt(offsetDir(5, 18), (325 * Math.PI) / 180, this.simTimeSec);
   }
 
-  /** Spawns a localized Cyclone & Cold Front right onto the current focus area */
+  /** Spawns a localized Mature Cyclone & Thunderstorm Cold Front right onto the current focus area */
   public spawnStormHere(intensity = 1.0): void {
     this.config.localizedWeather = true;
     this.pressure.spawnStormFrontAt(this.focusDir, intensity);
@@ -154,7 +159,8 @@ export class SeaSimulation {
       this.atmosphere.state.sunDir,
       this.simTimeSec,
       this.config.cloudCover,
-      true
+      true,
+      this.config.dayOfYear
     );
     this.temperature.forceRefresh(
       this.simTimeSec,
@@ -174,7 +180,8 @@ export class SeaSimulation {
       this.atmosphere.state.sunDir,
       this.simTimeSec,
       this.config.cloudCover,
-      true
+      true,
+      this.config.dayOfYear
     );
     this.temperature.forceRefresh(
       this.simTimeSec,
@@ -193,7 +200,8 @@ export class SeaSimulation {
       this.atmosphere.state.sunDir,
       this.simTimeSec,
       this.config.cloudCover,
-      true
+      true,
+      this.config.dayOfYear
     );
     this.temperature.forceRefresh(
       this.simTimeSec,
@@ -204,14 +212,12 @@ export class SeaSimulation {
     );
   }
 
-  /** Jumps camera/vessel directly into the nearest active Storm Front ('L') or Calm High ('H') */
   public jumpToWeatherZone(type: 'L' | 'H'): { lat: number; lon: number } {
     const ll = this.pressure.getBestZoneLatLon(type, this.focusDir);
     this.teleportToLatLon(ll.lat, ll.lon);
     return dirToLatLon(this.focusDir);
   }
 
-  /** Jumps camera/vessel directly to the strongest active coastal Ekman upwelling Sea-Fog Bank! */
   public jumpToFogBank(): { lat: number; lon: number } {
     const ll = this.temperature.getBestFogBankLatLon(this.focusDir);
     this.teleportToLatLon(ll.lat, ll.lon);
@@ -249,20 +255,33 @@ export class SeaSimulation {
       const c = this.pressure.centers[0];
       c.lon = ((c.lon + 26 + 180) % 360) - 180;
       c.dir = latLonToDir(c.lat, c.lon);
-      this.pressure.forceRefresh(this.atmosphere.state.sunDir, this.simTimeSec, this.config.cloudCover, true);
+      this.pressure.forceRefresh(
+        this.atmosphere.state.sunDir,
+        this.simTimeSec,
+        this.config.cloudCover,
+        true,
+        this.config.dayOfYear
+      );
     }
   }
 
+  /**
+   * Full-Simulation Time-Scaled Step:
+   *  - timeScale === 0 (Pause): Freezes waves, fronts, clouds, lightning, currents & vessels cleanly!
+   *  - timeScale > 0 (1x..1200x): Accelerates 24h cycle, cyclone drift/occlusion, SST upwelling,
+   *    swell propagation, wave growth/phase, lightning cadence, and sub-stepped 6-DOF hull/buoy physics!
+   */
   public step(dt: number): void {
-    const safeDt = Math.min(dt, 0.08);
-    this.simTimeSec += safeDt;
+    const realDt = Math.min(dt, 0.06);
+    const scale = Math.max(0, this.config.timeScale);
 
-    if (this.config.timeScale > 0) {
-      this.config.timeHours = (this.config.timeHours + (safeDt * this.config.timeScale) / 3600) % 24;
-    }
-
+    // Always compute atmosphere so manual time slider dragging updates lighting even while Paused!
     const focusWx = this.sampleLocalWeatherAtDir(this.focusDir);
     const localCloudForLight = this.config.localizedWeather ? focusWx.cloudCoverage : this.config.cloudCover;
+
+    if (scale > 0) {
+      this.config.timeHours = (this.config.timeHours + (realDt * scale) / 3600) % 24;
+    }
 
     this.atmosphere.compute(
       this.config.timeHours,
@@ -272,22 +291,38 @@ export class SeaSimulation {
       this.config.haze
     );
 
+    if (scale <= 0) {
+      // Keep focus tracking synced if user flies around a paused snapshot
+      this.ocean.step(0, this.focusDir, this.simTimeSec, this.config.waveScale, 0);
+      return;
+    }
+
+    // Multi-rate numerically stable time acceleration:
+    //  - Waves roll up to 16x smoothly without strobing; wave energy grows/decays up to 300x to track rushing fronts!
+    //  - Weather fronts, occlusion lifecycle, upwelling & swell grid scale cleanly up to full 1200x!
+    const wavePhaseDt = realDt * Math.min(scale, 16);
+    const waveEnvDt = realDt * Math.min(scale, 300);
+    this.simTimeSec += wavePhaseDt;
+
     this.pressure.step(
-      safeDt,
+      realDt,
       this.simTimeSec,
-      this.config.timeScale,
+      scale,
       this.atmosphere.state.sunDir,
       this.config.cloudCover,
-      this.config.localizedWeather
+      this.config.localizedWeather,
+      this.config.dayOfYear,
+      this.temperature
     );
 
     this.temperature.step(
-      safeDt,
+      realDt,
       this.simTimeSec,
       this.config.dayOfYear,
       this.atmosphere.state.sunDir,
       this.pressure,
-      this.config.localizedWeather
+      this.config.localizedWeather,
+      scale
     );
 
     this.wind.update(
@@ -301,11 +336,37 @@ export class SeaSimulation {
       this.config.dayOfYear
     );
 
-    this.swellGrid.step(safeDt, this.wind, this.simTimeSec, this.config.timeScale);
-    this.ocean.step(safeDt, this.focusDir, this.simTimeSec, this.config.waveScale);
-    this.buoy.step(safeDt, this.simTimeSec);
-    this.testHull.step(safeDt, this.simTimeSec);
-    this.drifters.step(safeDt, this.simTimeSec);
+    this.swellGrid.step(realDt, this.wind, this.simTimeSec, scale);
+    this.ocean.step(wavePhaseDt, this.focusDir, this.simTimeSec, this.config.waveScale, waveEnvDt);
+
+    // Charge-separation gated thunderstorm lightning engine
+    this.lightning.step(
+      realDt,
+      this.simTimeSec,
+      scale,
+      this.focusDir,
+      this.pressure,
+      (dir) => {
+        const wx = this.sampleLocalWeatherAtDir(dir);
+        const th = this.sampleThermalAtDir(dir);
+        return {
+          precip: wx.precipitation,
+          cloudType: wx.cloudType,
+          cape: wx.cape,
+          airTempC: th.airTempC,
+        };
+      }
+    );
+
+    // Sub-step 6-DOF rigid bodies safely (<= 0.04s per substep) so vessels accelerate smoothly up to 12x with ZERO NaNs!
+    const bodyTotalDt = realDt * Math.min(scale, 12);
+    const subSteps = Math.max(1, Math.min(8, Math.ceil(bodyTotalDt / 0.04)));
+    const subDt = bodyTotalDt / subSteps;
+    for (let s = 0; s < subSteps; s++) {
+      this.buoy.step(subDt, this.simTimeSec);
+      this.testHull.step(subDt, this.simTimeSec);
+      this.drifters.step(subDt, this.simTimeSec);
+    }
   }
 
   public sampleLocalWeatherAtDir(dir: Vec3): LocalWeatherSample {

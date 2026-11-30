@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { SeaSimulation } from '../sim/seaSimulation';
+import { MAX_LIGHTNING_FLASHES } from '../sim/lightningEngine';
 import {
   ATMOSPHERE_RADIUS,
   CLOUD_ALT_MAX,
@@ -17,6 +18,7 @@ export interface AtmospherePostPass {
     colorTex: THREE.Texture,
     depthTex: THREE.DepthTexture,
     weatherTex: THREE.DataTexture,
+    extraWeatherTex: THREE.DataTexture,
     thermalTex: THREE.DataTexture,
     cloudSpinRad: number
   ) => void;
@@ -34,17 +36,19 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
   precision highp float;
 
   #define PLANET_R ${PLANET_RADIUS.toFixed(1)}
-  #define CLOUD_R_MIN ${(PLANET_RADIUS + CLOUD_ALT_MIN).toFixed(1)}
+  #define CLOUD_R_MIN ${(PLANET_RADIUS + CLOUD_ALT_MIN - 24.0).toFixed(1)}
   #define CLOUD_R_MAX ${(PLANET_RADIUS + CLOUD_ALT_MAX).toFixed(1)}
   #define ATMO_R ${ATMOSPHERE_RADIUS.toFixed(1)}
+  #define MAX_LIGHTNING ${MAX_LIGHTNING_FLASHES}
   #define PI 3.14159265359
 
   varying vec2 vUv;
 
   uniform sampler2D tColor;
   uniform sampler2D tDepth;
-  uniform sampler2D uWeatherTex; // Equirectangular Nubis Weather Map: R=coverage, G=cloudType, B=precip, A=windNorm
-  uniform sampler2D uThermalTex; // Equirectangular Thermal Map: R=SST, G=AirTemp, B=MarineFog, A=Instability
+  uniform sampler2D uWeatherTex;      // R=coverage, G=cloudType, B=precip, A=windNorm
+  uniform sampler2D uExtraWeatherTex; // R=cape, G=snowFraction, B=shelfCloudFactor, A=occludedFront
+  uniform sampler2D uThermalTex;      // R=SST, G=AirTemp, B=MarineFog, A=Instability
 
   uniform mat4 uInvProj;
   uniform mat4 uCamWorld;
@@ -56,7 +60,9 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
   uniform float uHaze;
   uniform float uCloudSpin;
   uniform float uSimTime;
-  uniform vec4 uPressureCenters[6]; // xyz=unit dir on planet, w=signed strength (- = Cyclone L, + = High H)
+  uniform vec4 uPressureCenters[6];
+  uniform vec4 uLightningA[MAX_LIGHTNING]; // xyz=unit dir, w=liveIntensity
+  uniform vec4 uLightningB[MAX_LIGHTNING]; // x=altM, y=isCloudToSea, z=radiusRad
 
   vec2 intersectSphere(vec3 ro, vec3 rd, float rad) {
     float b = dot(ro, rd);
@@ -150,16 +156,23 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
     vec3 u = p / r;
     vec2 eqUV = dirToEquirectUV(u);
     vec4 wx = texture2D(uWeatherTex, eqUV);
+    vec4 ex = texture2D(uExtraWeatherTex, eqUV);
     vec4 th = texture2D(uThermalTex, eqUV);
     wxOut = wx;
-    // Unstable cold-air outbreaks over warm water (th.a > 0.55) trigger extra convective cumulus coverage!
-    float convBoost = smoothstep(0.55, 0.92, th.a) * 0.16;
+    float convBoost = smoothstep(0.55, 0.92, th.a) * 0.16 + ex.r * 0.08;
     float coverage = clamp(wx.r + convBoost, 0.0, 1.0);
     if (coverage < 0.025) return 0.0;
 
     float cloudType = clamp(wx.g + convBoost * 0.85, 0.0, 1.0);
     float precip = wx.b;
-    float heightProfile = cloudHeightGradient(hNorm, cloudType);
+    float shelfCloud = ex.b;
+    // Lowered Arcus Shelf Cloud along leading Cold Front gust edges (drops base ~24m lower!)
+    float baseShift = mix(0.09, 0.0, clamp(shelfCloud * 1.4, 0.0, 1.0));
+    float adjH = clamp((hNorm - baseShift) / max(1.0 - baseShift, 0.01), 0.0, 1.0);
+    float heightProfile = cloudHeightGradient(adjH, cloudType);
+    if (shelfCloud > 0.25 && hNorm < 0.22) {
+      heightProfile = max(heightProfile, smoothstep(0.0, 0.07, hNorm) * smoothstep(0.24, 0.10, hNorm) * shelfCloud * 0.95);
+    }
     if (heightProfile < 0.005) return 0.0;
 
     // 1. Local Front-Coupled Swirl & Zonal Wind Shear Advection (NEVER a single static global texture!)
@@ -332,16 +345,16 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
       float moonVis = smoothstep(-0.08, 0.22, dot(uP, uMoonDir)) * (1.0 - sunDay * 0.85) * uMoonPhase;
       skyFillSum += viewTrans * vec3(0.03, 0.06, 0.13) * dR * moonVis * 0.00024;
 
-      // 1A. Visible Rain Squall Curtains & Visibility Fronts beneath dense L Cyclone storm cores!
+      // 1A. Visible Rain / Snow Squall Curtains & Visibility Fronts beneath dense storm cores!
       if (belowCloudTop && alt < 135.0 && localPrecip > 0.34 && t > 14.0 && t < 1550.0) {
+        float localSnow = texture2D(uExtraWeatherTex, eqP).g;
         float rainBand = smoothstep(0.34, 0.80, localPrecip) * (1.0 - smoothstep(105.0, 135.0, alt));
-        float streak = noise3(uP * 85.0 + vec3(0.0, alt * 0.015 + uSimTime * 0.24, 0.0));
-        // Inside intense squall cores (precip > 0.55), continuous mist drops visibility dramatically!
-        float squallVeil = smoothstep(0.52, 0.92, localPrecip) * 0.0018;
+        float streak = noise3(uP * 85.0 + vec3(0.0, alt * 0.015 + uSimTime * (0.24 - localSnow * 0.16), 0.0));
+        float squallVeil = smoothstep(0.52, 0.92, localPrecip) * (0.0018 + localSnow * 0.0014);
         float rainDens = rainBand * (smoothstep(0.24, 0.78, streak) * 0.0021 + squallVeil);
         float rSigma = rainDens * atmoDt;
         float rStepT = exp(-rSigma);
-        vec3 rainCol = mix(vec3(0.02, 0.03, 0.05), vec3(0.24, 0.29, 0.35), sunDay);
+        vec3 rainCol = mix(vec3(0.02, 0.03, 0.05), mix(vec3(0.24, 0.29, 0.35), vec3(0.72, 0.78, 0.86), localSnow), sunDay);
         rainScatter += rainTrans * rainCol * (1.0 - rStepT);
         rainTrans *= rStepT;
       }
@@ -468,7 +481,23 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
           float sigma = dens * cDt * extCoeff;
           float sTrans = exp(-sigma);
 
-          vec3 stepCol = ambCol * 0.72 + (sunLight + moonLight) * lightE * (0.58 + cPhase * 1.85);
+          // Intra-cloud & Cloud-to-Sea Volumetric Lightning Illumination (visible from sea level AND night orbit!)
+          vec3 lightningGlow = vec3(0.0);
+          for (int k = 0; k < MAX_LIGHTNING; k++) {
+            vec4 lfA = uLightningA[k];
+            if (lfA.w <= 0.01) continue;
+            vec4 lfB = uLightningB[k];
+            float angL = acos(clamp(dot(uP, lfA.xyz), -1.0, 1.0));
+            float radL = max(lfB.z, 0.03);
+            if (angL < radL * 2.8) {
+              float radialFall = exp(-pow(angL / radL, 2.0));
+              float altDiff = abs((length(p) - PLANET_R) - lfB.x);
+              float vertFall = exp(-pow(altDiff / 140.0, 2.0));
+              lightningGlow += vec3(0.76, 0.88, 1.0) * (lfA.w * radialFall * vertFall * 3.8);
+            }
+          }
+
+          vec3 stepCol = ambCol * 0.72 + (sunLight + moonLight) * lightE * (0.58 + cPhase * 1.85) + lightningGlow;
           cloudScatter += cloudTrans * stepCol * (1.0 - sTrans);
           cloudTrans *= sTrans;
           if (cloudTrans < 0.02) {
@@ -503,6 +532,7 @@ export function createAtmospherePostPass(): AtmospherePostPass {
       tColor: { value: null },
       tDepth: { value: null },
       uWeatherTex: { value: null },
+      uExtraWeatherTex: { value: null },
       uThermalTex: { value: null },
       uInvProj: { value: new THREE.Matrix4() },
       uCamWorld: { value: new THREE.Matrix4() },
@@ -523,6 +553,12 @@ export function createAtmospherePostPass(): AtmospherePostPass {
           new THREE.Vector4(0, 1, 0, 0),
         ],
       },
+      uLightningA: {
+        value: Array.from({ length: MAX_LIGHTNING_FLASHES }, () => new THREE.Vector4(0, 1, 0, 0)),
+      },
+      uLightningB: {
+        value: Array.from({ length: MAX_LIGHTNING_FLASHES }, () => new THREE.Vector4(180, 0, 0.08, 0)),
+      },
     },
   });
 
@@ -534,12 +570,13 @@ export function createAtmospherePostPass(): AtmospherePostPass {
     scene,
     camera,
     material,
-    update(sim, mainCamera, colorTex, depthTex, weatherTex, thermalTex, cloudSpinRad) {
+    update(sim, mainCamera, colorTex, depthTex, weatherTex, extraWeatherTex, thermalTex, cloudSpinRad) {
       const u = material.uniforms;
       const atmo = sim.getAtmosphere();
       u.tColor.value = colorTex;
       u.tDepth.value = depthTex;
       u.uWeatherTex.value = weatherTex;
+      u.uExtraWeatherTex.value = extraWeatherTex;
       u.uThermalTex.value = thermalTex;
       u.uInvProj.value.copy(mainCamera.projectionMatrixInverse);
       u.uCamWorld.value.copy(mainCamera.matrixWorld);
@@ -557,6 +594,16 @@ export function createAtmospherePostPass(): AtmospherePostPass {
       for (let i = 0; i < 6; i++) {
         const b = i * 4;
         pcs[i].set(srcP[b], srcP[b + 1], srcP[b + 2], srcP[b + 3]);
+      }
+
+      const lA = u.uLightningA.value as THREE.Vector4[];
+      const lB = u.uLightningB.value as THREE.Vector4[];
+      const srcLA = sim.lightning.gpuFlashA;
+      const srcLB = sim.lightning.gpuFlashB;
+      for (let i = 0; i < MAX_LIGHTNING_FLASHES; i++) {
+        const b = i * 4;
+        lA[i].set(srcLA[b], srcLA[b + 1], srcLA[b + 2], srcLA[b + 3]);
+        lB[i].set(srcLB[b], srcLB[b + 1], srcLB[b + 2], srcLB[b + 3]);
       }
     },
   };

@@ -154,10 +154,10 @@ export class NauticalHud {
               </div>
             </div>
 
-            <!-- 24h Time Cycle -->
+            <!-- 24h Full-Simulation Time Speed -->
             <div class="section">
               <div class="section-header">
-                <span>24h Planet Day/Night Cycle</span>
+                <span>Full-Sim Time Speed</span>
                 <span class="control-val" id="val-time">14:48</span>
               </div>
               <div class="control-row">
@@ -165,10 +165,11 @@ export class NauticalHud {
               </div>
               <div class="btn-group">
                 <button class="chip-btn speed-btn" data-speed="0">Pause</button>
-                <button class="chip-btn speed-btn" data-speed="1">1×</button>
-                <button class="chip-btn speed-btn active" data-speed="120">120×</button>
-                <button class="chip-btn speed-btn" data-speed="900">900×</button>
-                <button class="chip-btn speed-btn" data-speed="2400">24h/36s</button>
+                <button class="chip-btn speed-btn active" data-speed="1">1×</button>
+                <button class="chip-btn speed-btn" data-speed="10">10×</button>
+                <button class="chip-btn speed-btn" data-speed="60">60×</button>
+                <button class="chip-btn speed-btn" data-speed="300">300×</button>
+                <button class="chip-btn speed-btn" data-speed="1200">1200×</button>
               </div>
               <div class="btn-group">
                 <button class="chip-btn season-btn active" data-day="172">Midsummer</button>
@@ -251,6 +252,10 @@ export class NauticalHud {
               <div class="toggle-row" id="tog-dynamic-wx">
                 <span>Dynamic Gusts & Sea-Breeze</span>
                 <div class="toggle-switch on" id="sw-dynamic-wx"></div>
+              </div>
+              <div class="toggle-row" id="tog-audio">
+                <span>Procedural Storm & Thunder Audio</span>
+                <div class="toggle-switch" id="sw-audio"></div>
               </div>
             </div>
 
@@ -338,7 +343,7 @@ export class NauticalHud {
       'chart-loc-label', 'h-stw', 'h-sog', 'h-heel', 'h-pitch',
       'probe-card', 'probe-list', 'tool-hint',
       'controls-wrapper', 'controls-body', 'controls-collapse-label', 'chart-panel', 'buoy-card',
-      'sw-localized-wx', 'sw-dynamic-wx', 'sw-hull', 'sw-buoy', 'sw-wind-streams', 'sw-current-grid', 'btn-sails-toggle',
+      'sw-localized-wx', 'sw-dynamic-wx', 'sw-audio', 'sw-hull', 'sw-buoy', 'sw-wind-streams', 'sw-current-grid', 'btn-sails-toggle',
     ];
     for (const id of ids) {
       const el = this.root.querySelector(`#${id}`) as HTMLElement | null;
@@ -387,6 +392,20 @@ export class NauticalHud {
     this.root.querySelectorAll('.season-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.sim.config.dayOfYear = parseInt((btn as HTMLElement).dataset.day || '172', 10);
+        this.sim.pressure.forceRefresh(
+          this.sim.getAtmosphere().sunDir,
+          this.sim.simTimeSec,
+          this.sim.config.cloudCover,
+          this.sim.config.localizedWeather,
+          this.sim.config.dayOfYear
+        );
+        this.sim.temperature.forceRefresh(
+          this.sim.simTimeSec,
+          this.sim.config.dayOfYear,
+          this.sim.getAtmosphere().sunDir,
+          this.sim.pressure,
+          this.sim.config.localizedWeather
+        );
         this.root.querySelectorAll('.season-btn').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
       });
@@ -534,6 +553,12 @@ export class NauticalHud {
       this.els['sw-dynamic-wx'].classList.toggle('on', this.sim.config.dynamicWeather);
     });
 
+    this.root.querySelector('#tog-audio')?.addEventListener('click', () => {
+      const next = !this.sceneMgr.audio.enabled;
+      this.sceneMgr.audio.setEnabled(next);
+      this.els['sw-audio'].classList.toggle('on', next);
+    });
+
     this.root.querySelectorAll('.cam-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mode = (btn as HTMLElement).dataset.cam as CameraMode;
@@ -661,9 +686,21 @@ export class NauticalHud {
     const localTh = this.sim.sampleThermalAtDir(this.sim.focusDir);
     const propSwell = this.sim.sampleSwellAtDir(this.sim.focusDir);
     this.els['tele-current'].textContent = `${curKts.toFixed(2)} kt · ${Math.round(localWx.pressureHpa)} hPa`;
-    const fogTag = localTh.marineFogDensity > 0.25 ? ' · FOG' : '';
-    this.els['tele-temp'].textContent = `${localTh.airTempC.toFixed(1)}° / ${localTh.sstC.toFixed(1)}°C${fogTag}`;
-    this.els['val-wx-regime'].textContent = localWx.regimeLabel;
+    const phaseTag =
+      localWx.precipPhase === 'snow'
+        ? ' · SNOW'
+        : localWx.precipPhase === 'sleet'
+        ? ' · SLEET'
+        : localWx.precipPhase === 'rain' && localWx.cape > 0.35
+        ? ' · T-STORM'
+        : localWx.precipPhase === 'rain'
+        ? ' · RAIN'
+        : localTh.marineFogDensity > 0.25
+        ? ' · FOG'
+        : '';
+    this.els['tele-temp'].textContent = `${localTh.airTempC.toFixed(1)}° / ${localTh.sstC.toFixed(1)}°C${phaseTag}`;
+    const capeStr = localWx.cape > 0.32 ? ` · CAPE ${Math.round(localWx.cape * 2800)}` : '';
+    this.els['val-wx-regime'].textContent = `${localWx.regimeLabel}${capeStr}`;
 
     this.els['val-time'].textContent = timeStr;
     if (!this.timeSliderActive) {

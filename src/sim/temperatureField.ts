@@ -258,16 +258,18 @@ export class PlanetaryTemperatureField {
     dayOfYear: number,
     sunDir: Vec3,
     pressure: PlanetaryPressureField,
-    localizedWeather = true
+    localizedWeather = true,
+    timeScale = 1.0
   ): void {
     const safeDt = clamp(dt, 0, 0.12);
     this.lastPressure = pressure;
     this.lastLocalizedWeather = localizedWeather;
     this.lastSimTimeSec = simTimeSec;
+    if (timeScale <= 0) return;
 
     this.accumUpdateSec += safeDt;
     if (this.accumUpdateSec >= 0.125) {
-      const stepDt = this.accumUpdateSec;
+      const stepDt = this.accumUpdateSec * clamp(timeScale, 0.2, 600);
       this.accumUpdateSec = 0;
       this.updateUpwellingGrid(stepDt, simTimeSec, dayOfYear, sunDir, pressure, localizedWeather, false);
       this.rebuildThermalTexture(simTimeSec, dayOfYear, sunDir, pressure, localizedWeather);

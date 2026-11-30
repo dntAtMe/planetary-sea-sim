@@ -7,6 +7,7 @@ import { createAtmospherePostPass, AtmospherePostPass } from './atmosphereShell'
 import { createFoamAdvectionBuffer, FoamAdvectionBuffer } from './foamBuffer';
 import { createOverlaySystem, OverlayFlags, OverlaySystem } from './overlays';
 import { createWorldLandmarksSystem, WorldLandmarksSystem } from './worldLandmarks';
+import { StormAudioEngine } from './stormAudio';
 import { clamp } from '../sim/noise';
 import { PLANET_RADIUS, getTangentFrame, normalize3 } from '../sim/planetMath';
 import { Vec3 } from '../sim/types';
@@ -22,10 +23,12 @@ export class SceneManager {
   private readonly sim: SeaSimulation;
   private readonly geoTexture: THREE.DataTexture;
   private readonly weatherTexture: THREE.DataTexture;
+  private readonly extraWeatherTexture: THREE.DataTexture;
   private lastWeatherTexVersion = -1;
   private readonly thermalTexture: THREE.DataTexture;
   private lastThermalTexVersion = -1;
   private readonly foamBuffer: FoamAdvectionBuffer;
+  public readonly audio: StormAudioEngine;
   private readonly spaceSky: SpaceSkySystem;
   private readonly ocean: OceanSystem;
   private readonly terrain: TerrainSystem;
@@ -154,6 +157,22 @@ export class SceneManager {
     this.weatherTexture.flipY = false;
     this.weatherTexture.needsUpdate = true;
     this.lastWeatherTexVersion = p.weatherTexVersion;
+
+    this.extraWeatherTexture = new THREE.DataTexture(
+      p.extraWeatherData,
+      p.texWidth,
+      p.texHeight,
+      THREE.RGBAFormat,
+      THREE.UnsignedByteType
+    );
+    this.extraWeatherTexture.minFilter = THREE.LinearFilter;
+    this.extraWeatherTexture.magFilter = THREE.LinearFilter;
+    this.extraWeatherTexture.wrapS = THREE.RepeatWrapping;
+    this.extraWeatherTexture.wrapT = THREE.ClampToEdgeWrapping;
+    this.extraWeatherTexture.flipY = false;
+    this.extraWeatherTexture.needsUpdate = true;
+
+    this.audio = new StormAudioEngine();
 
     const th = sim.temperature;
     this.thermalTexture = new THREE.DataTexture(
@@ -401,12 +420,17 @@ export class SceneManager {
   }
 
   public render(dt: number): void {
-    const safeDt = Math.min(dt, 0.08);
+    const safeDt = Math.min(dt, 0.06);
     const wind = this.sim.sampleWindAtDir(this.sim.focusDir, 10.0);
+    const simScale = Math.max(0, this.sim.config.timeScale);
+    const simVisualDt = simScale > 0 ? safeDt * Math.min(simScale, 16) : 0;
 
-    const timeBoost = 1.0 + clamp(this.sim.config.timeScale / 500, 0, 4.0);
-    const cloudAngVel = (0.0065 + wind.speedMs * 0.00075) * timeBoost;
-    this.cloudSpinRad = (this.cloudSpinRad + cloudAngVel * safeDt) % (Math.PI * 2);
+    // Cloud drift cleanly freezes on Pause (0x) and accelerates smoothly with timeScale!
+    if (simScale > 0) {
+      const cloudBoost = clamp(Math.pow(Math.max(1, simScale), 0.52), 1.0, 28.0);
+      const cloudAngVel = (0.0045 + wind.speedMs * 0.00055) * cloudBoost;
+      this.cloudSpinRad = (this.cloudSpinRad + cloudAngVel * safeDt) % (Math.PI * 2);
+    }
 
     let rudder = 0;
     if (this.keys.has('KeyQ')) rudder -= 1;
@@ -608,6 +632,7 @@ export class SceneManager {
 
     if (this.sim.pressure.weatherTexVersion !== this.lastWeatherTexVersion) {
       this.weatherTexture.needsUpdate = true;
+      this.extraWeatherTexture.needsUpdate = true;
       this.lastWeatherTexVersion = this.sim.pressure.weatherTexVersion;
     }
     if (this.sim.temperature.thermalTexVersion !== this.lastThermalTexVersion) {
@@ -615,13 +640,26 @@ export class SceneManager {
       this.lastThermalTexVersion = this.sim.temperature.thermalTexVersion;
     }
 
-    // Step persistent Ping-Pong GPU Foam & Wake Advection Buffer!
-    this.foamBuffer.update(this.renderer, this.sim, safeDt);
+    // Step persistent Ping-Pong GPU Foam & Wake Advection Buffer (freezes on Pause, scales with time!)
+    this.foamBuffer.update(this.renderer, this.sim, simVisualDt);
 
     this.spaceSky.update(atmo);
     this.terrain.update(this.sim, this.weatherTexture, this.cloudSpinRad);
-    this.landmarks.update(this.sim, safeDt, camAlt);
-    this.overlays.update(this.sim, safeDt, this.overlayFlags, camAlt);
+    this.landmarks.update(this.sim, simVisualDt, camAlt);
+    this.overlays.update(this.sim, simVisualDt, this.overlayFlags, camAlt);
+
+    // Optional procedural Web Audio storm/wind/surf/thunder soundscape
+    const focusWxAudio = this.sim.sampleLocalWeatherAtDir(this.sim.focusDir);
+    const thunderCues = this.sim.lightning.drainThunderCues();
+    this.audio.update(
+      wind.speedKnots,
+      this.sim.getSeaSummary().significantWaveHeightM,
+      focusWxAudio.precipitation,
+      focusWxAudio.snowFraction,
+      camAlt,
+      this.sim.config.timeScale,
+      thunderCues
+    );
 
     // Pass 1A: Render terrain + shallow sandy/rocky seabed into seabedTarget for true underwater refraction & caustics!
     if (camAlt < 650) {
@@ -639,6 +677,7 @@ export class SceneManager {
       this.sim,
       this.camera,
       this.weatherTexture,
+      this.extraWeatherTexture,
       this.thermalTexture,
       this.foamBuffer.getTexture(),
       this.foamBuffer.worldSpanM,
@@ -647,20 +686,21 @@ export class SceneManager {
       this.bufWidth,
       this.bufHeight,
       this.cloudSpinRad,
-      safeDt
+      simVisualDt
     );
 
-    // Pass 1B: Render space, planet terrain, spherical ocean (with seabed refraction + caustics + persistent foam!), sailboat & buoys into HDR + DepthTexture
+    // Pass 1B: Render space, planet terrain, spherical ocean, landmarks, sailboat & buoys into HDR + DepthTexture
     this.renderer.setRenderTarget(this.sceneTarget);
     this.renderer.render(this.scene, this.camera);
 
-    // Pass 2: Composite exact depth-tested Rayleigh atmosphere + 3D volumetric clouds + rain curtains + marine advection sea fog!
+    // Pass 2: Composite exact depth-tested Rayleigh atmosphere + 3D volumetric clouds + lightning flashes + rain/snow + sea fog!
     this.atmospherePass.update(
       this.sim,
       this.camera,
       this.sceneTarget.texture,
       this.depthTexture,
       this.weatherTexture,
+      this.extraWeatherTexture,
       this.thermalTexture,
       this.cloudSpinRad
     );

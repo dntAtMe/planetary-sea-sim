@@ -248,6 +248,8 @@ export class SphericalSwellGrid {
       this.refreshWindField(windEngine, simTimeSec);
     }
 
+    if (timeScale <= 0) return;
+
     const safeDt = Math.min(dt, 0.1);
     this.accumSec += safeDt;
 
@@ -266,8 +268,8 @@ export class SphericalSwellGrid {
     const elapsed = Math.min(this.accumSec, STEP_INTERVAL_SEC * 3.0);
     this.accumSec = 0;
 
-    // Match PlanetaryPressureField's smooth timeScale responsiveness (default timeScale=120 -> ~1.29x)
-    const rateScale = 1.0 + clamp(Math.max(0, timeScale) / 420.0, 0, 4.5);
+    // Scale swell propagation directly with timeScale (sub-stepped safely so swells never tunnel through islands!)
+    const rateScale = clamp(Math.pow(Math.max(1, timeScale), 0.58), 1.0, 22.0);
     const totalSubDt = elapsed * rateScale;
 
     this.advectAndInject(totalSubDt, true);
@@ -285,7 +287,7 @@ export class SphericalSwellGrid {
 
     // Sub-step if displacement would exceed MAX_STEP_CELLS so swells never skip over narrow islands
     const rawStepCells = SWELL_CG_RAD_PER_SEC * totalSubDt * cellsPerRad;
-    const subSteps = rawStepCells > MAX_STEP_CELLS ? Math.min(4, Math.ceil(rawStepCells / MAX_STEP_CELLS)) : 1;
+    const subSteps = rawStepCells > MAX_STEP_CELLS ? Math.min(8, Math.ceil(rawStepCells / MAX_STEP_CELLS)) : 1;
     const subDt = totalSubDt / subSteps;
     const stepRad = SWELL_CG_RAD_PER_SEC * subDt;
     const stepCells = Math.min(stepRad * cellsPerRad, MAX_STEP_CELLS);

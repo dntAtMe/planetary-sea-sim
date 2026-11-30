@@ -299,11 +299,21 @@ export class BalticChartView {
     w: number,
     h: number,
     dpr: number,
-    kind: 'cold' | 'warm'
+    kind: 'cold' | 'warm' | 'occluded'
   ): void {
     if (pts.length < 2) return;
-    ctx.strokeStyle = kind === 'cold' ? 'rgba(56, 189, 248, 0.85)' : 'rgba(248, 113, 113, 0.78)';
-    ctx.fillStyle = kind === 'cold' ? 'rgba(56, 189, 248, 0.90)' : 'rgba(248, 113, 113, 0.85)';
+    ctx.strokeStyle =
+      kind === 'cold'
+        ? 'rgba(56, 189, 248, 0.85)'
+        : kind === 'occluded'
+        ? 'rgba(192, 132, 252, 0.90)'
+        : 'rgba(248, 113, 113, 0.78)';
+    ctx.fillStyle =
+      kind === 'cold'
+        ? 'rgba(56, 189, 248, 0.90)'
+        : kind === 'occluded'
+        ? 'rgba(192, 132, 252, 0.92)'
+        : 'rgba(248, 113, 113, 0.85)';
     ctx.lineWidth = 1.45 * dpr;
 
     const screenPts = pts.map((pt) => ({
@@ -335,7 +345,8 @@ export class BalticChartView {
       const ny = tx;
       const sz = 2.6 * dpr;
 
-      if (kind === 'cold') {
+      const drawTri = kind === 'cold' || (kind === 'occluded' && i % 4 === 1);
+      if (drawTri) {
         ctx.beginPath();
         ctx.moveTo(b.x - tx * sz, b.y - ty * sz);
         ctx.lineTo(b.x + tx * sz, b.y + ty * sz);
@@ -400,8 +411,9 @@ export class BalticChartView {
       }
     }
 
-    // Animated planetary wind streamlines
-    const stepDt = Math.min(dt, 0.05);
+    // Animated planetary wind streamlines (cleanly paused at 0x and accelerated with timeScale!)
+    const mapTimeMul = this.sim.config.timeScale <= 0 ? 0 : clamp(Math.pow(this.sim.config.timeScale, 0.35), 1, 6);
+    const stepDt = Math.min(dt, 0.05) * mapTimeMul;
     ctx.lineCap = 'round';
     for (let i = 0; i < this.particles.length; i++) {
       const p = this.particles[i];
@@ -438,11 +450,12 @@ export class BalticChartView {
       ctx.stroke();
     }
 
-    // Meteorological Cold/Warm Fronts & Pressure Centers
+    // Meteorological Cold/Warm/Occluded Fronts & Pressure Centers
     if (this.sim.config.localizedWeather && this.activeLayer === 'radar') {
       for (const c of this.sim.pressure.centers) {
         if (c.type === 'L') {
           const fronts = this.sim.pressure.getFrontPolylines(c);
+          this.drawFrontPolyline(ctx, fronts.occluded, w, h, dpr, 'occluded');
           this.drawFrontPolyline(ctx, fronts.cold, w, h, dpr, 'cold');
           this.drawFrontPolyline(ctx, fronts.warm, w, h, dpr, 'warm');
         }
@@ -466,6 +479,19 @@ export class BalticChartView {
         ctx.fillText(c.type, cx, cy);
       }
       ctx.textBaseline = 'alphabetic';
+
+      // Live Thunderstorm Lightning Strike Flashes on Radar Map!
+      for (const bolt of this.sim.lightning.activeBolts) {
+        const liveI = this.sim.lightning.getBoltLiveIntensity(bolt);
+        if (liveI < 0.1) continue;
+        const uv = dirToEquirectUV(bolt.dir);
+        const lx = uv.u * w;
+        const ly = uv.v * h;
+        ctx.fillStyle = `rgba(254, 240, 138, ${clamp(liveI, 0.2, 1.0).toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(lx, ly, (2.2 + liveI * 2.4) * dpr, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
     // Iconic World City & Landmark Markers on the Miniature Earth Map
