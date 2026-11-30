@@ -427,8 +427,9 @@ export class SceneManager {
 
     // Cloud drift cleanly freezes on Pause (0x) and accelerates smoothly with timeScale!
     if (simScale > 0) {
-      const cloudBoost = clamp(Math.pow(Math.max(1, simScale), 0.52), 1.0, 28.0);
-      const cloudAngVel = (0.0045 + wind.speedMs * 0.00055) * cloudBoost;
+      // Gentle physical cloud drift synced to timeScale (avoids frantic UV-sliding inside storm masks!)
+      const cloudBoost = clamp(Math.pow(Math.max(1, simScale), 0.45), 1.0, 14.0);
+      const cloudAngVel = (0.00085 + wind.speedMs * 0.00014) * cloudBoost;
       this.cloudSpinRad = (this.cloudSpinRad + cloudAngVel * safeDt) % (Math.PI * 2);
     }
 
