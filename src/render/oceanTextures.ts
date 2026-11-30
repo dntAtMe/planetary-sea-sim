@@ -130,8 +130,9 @@ export function generateOceanTextures(): OceanTexturePack {
   normalMap.needsUpdate = true;
 
   // =========================================================================
-  // 2. Seamless Periodic Cellular Lacy Foam & Bubble-Web Texture
-  //    Uses wrapped 2D Worley F2 - F1 cellular borders -> authentic lacy ocean foam webs!
+  // 2. Seamless Periodic Organic Froth & Lacy Bubble-Web Foam Texture
+  //    Blends domain-warped periodic FBM with multi-scale Worley webs so foam
+  //    looks naturally frothy and never exhibits geometric Voronoi cell grids!
   // =========================================================================
   const FN = 256;
   const foamData = new Uint8Array(FN * FN * 4);
@@ -149,9 +150,43 @@ export function generateOceanTextures(): OceanTexturePack {
     return pts;
   };
 
+  // Periodic smooth value noise for organic domain warping & feathery froth breakup
+  const makePeriodicGrid = (cells: number, seed: number) => {
+    const r = mulberry32(seed);
+    const g = new Float32Array(cells * cells);
+    for (let i = 0; i < g.length; i++) g[i] = r();
+    return g;
+  };
+  const samplePeriodicNoise = (u: number, v: number, cells: number, grid: Float32Array): number => {
+    const px = ((u % 1) + 1) % 1 * cells;
+    const py = ((v % 1) + 1) % 1 * cells;
+    const x0 = Math.floor(px) % cells;
+    const y0 = Math.floor(py) % cells;
+    const x1 = (x0 + 1) % cells;
+    const y1 = (y0 + 1) % cells;
+    const fx = px - Math.floor(px);
+    const fy = py - Math.floor(py);
+    const sx = fx * fx * (3 - 2 * fx);
+    const sy = fy * fy * (3 - 2 * fy);
+    const n00 = grid[y0 * cells + x0];
+    const n10 = grid[y0 * cells + x1];
+    const n01 = grid[y1 * cells + x0];
+    const n11 = grid[y1 * cells + x1];
+    return (n00 * (1 - sx) + n10 * sx) * (1 - sy) + (n01 * (1 - sx) + n11 * sx) * sy;
+  };
+
+  const gWarpX = makePeriodicGrid(6, 44101);
+  const gWarpY = makePeriodicGrid(6, 55207);
+  const gFbm1 = makePeriodicGrid(8, 66311);
+  const gFbm2 = makePeriodicGrid(16, 77417);
+  const gFbm3 = makePeriodicGrid(32, 88523);
+  const gFbm4 = makePeriodicGrid(64, 99631);
+
   const evalWorleyEdge = (u: number, v: number, cells: number, pts: Float32Array): { f1: number; edge: number } => {
-    const px = u * cells;
-    const py = v * cells;
+    const wu = ((u % 1) + 1) % 1;
+    const wv = ((v % 1) + 1) % 1;
+    const px = wu * cells;
+    const py = wv * cells;
     const ix = Math.floor(px);
     const iy = Math.floor(py);
     let d1 = 99.0;
@@ -172,8 +207,8 @@ export function generateOceanTextures(): OceanTexturePack {
         }
       }
     }
-    // Cell border ridge (bright white bubble web along cell boundaries!)
-    const edge = Math.exp(-Math.pow((d2 - d1) * 4.2, 2));
+    // Delicate thin bubble filament along warped cell edges (never chunky polygons)
+    const edge = Math.exp(-Math.pow((d2 - d1) * 4.8, 2));
     return { f1: d1, edge };
   };
 
@@ -186,16 +221,28 @@ export function generateOceanTextures(): OceanTexturePack {
     const v = y / FN;
     for (let x = 0; x < FN; x++) {
       const u = x / FN;
-      const wC = evalWorleyEdge(u, v, 7, ptsCoarse);
-      const wM = evalWorleyEdge(u, v, 13, ptsMed);
-      const wF = evalWorleyEdge(u, v, 29, ptsFine);
+      const wx = (samplePeriodicNoise(u, v, 6, gWarpX) - 0.5) * 0.14;
+      const wy = (samplePeriodicNoise(u, v, 6, gWarpY) - 0.5) * 0.14;
+      const uW = u + wx;
+      const vW = v + wy;
 
-      // R: Rich breaking whitecap body (dense lacy patches)
-      const body = Math.min(1, Math.max(0, (1.0 - wC.f1 * 0.95) * 0.65 + wM.edge * 0.55 + wF.edge * 0.28));
-      // G: Delicate stretched bubble-web lace (signature look of real sea foam!)
-      const lace = Math.min(1, Math.max(0, wC.edge * 0.52 + wM.edge * 0.48 + wF.edge * 0.36));
-      // B: Fine aerated micro-bubbles
-      const bubbles = Math.min(1, Math.max(0, (1.0 - wF.f1 * 1.1) * 0.65 + wF.edge * 0.5));
+      const fbm =
+        samplePeriodicNoise(uW, vW, 8, gFbm1) * 0.42 +
+        samplePeriodicNoise(uW, vW, 16, gFbm2) * 0.28 +
+        samplePeriodicNoise(uW, vW, 32, gFbm3) * 0.18 +
+        samplePeriodicNoise(u, v, 64, gFbm4) * 0.12;
+
+      const wC = evalWorleyEdge(uW, vW, 7, ptsCoarse);
+      const wM = evalWorleyEdge(uW, vW, 13, ptsMed);
+      const wF = evalWorleyEdge(uW, vW, 29, ptsFine);
+
+      // R: Soft organic frothy cloud-like whitecap body (FBM-driven, subtly textured by fine bubbles)
+      const body = Math.min(1, Math.max(0, fbm * 0.78 + wM.edge * 0.16 + wF.edge * 0.18));
+      // G: Delicate organic warped bubble-web lace (softened by FBM so no rigid Voronoi grid shows)
+      const laceRaw = wC.edge * 0.28 + wM.edge * 0.36 + wF.edge * 0.32;
+      const lace = Math.min(1, Math.max(0, laceRaw * (0.45 + 0.75 * fbm) + fbm * 0.24));
+      // B: Fine aerated micro-bubbles / spray grain
+      const bubbles = Math.min(1, Math.max(0, (1.0 - wF.f1 * 0.9) * 0.42 + wF.edge * 0.34 + samplePeriodicNoise(u, v, 64, gFbm4) * 0.34));
 
       const p = (y * FN + x) * 4;
       foamData[p + 0] = Math.round(body * 255);

@@ -160,11 +160,12 @@ export class OceanWaveEngine {
     for (let b = 0; b < FREQ_BANDS; b++) {
       const wCenter = Math.sqrt(bandEdges[b] * bandEdges[b + 1]);
       const dOmega = bandEdges[b + 1] - bandEdges[b];
-      const bandAzOffset = (b * 0.37) * (TWO_PI / DIR_SECTORS);
+      // Golden-ratio stagger across frequency bands prevents coherent parallel roller ridges!
+      const bandAzOffset = (b * 0.6180339) * (TWO_PI / DIR_SECTORS);
 
       for (let s = 0; s < DIR_SECTORS; s++) {
         const baseAz = (s / DIR_SECTORS) * TWO_PI + bandAzOffset;
-        const azJitter = (rng() - 0.5) * (20.0 * DEG2RAD);
+        const azJitter = (rng() - 0.5) * (18.0 * DEG2RAD);
         const omegaJitter = 0.93 + rng() * 0.14;
         this.bins.push({
           bandIdx: b,
@@ -294,14 +295,16 @@ export class OceanWaveEngine {
       const wMid = Math.sqrt(wLo * wHi);
       const subD = (wHi - wLo) / 5.0;
 
-      // Mitsuyasu / Hasselmann frequency-dependent directional spreading:
-      // Narrowest at spectral peak omegaP, wide & short-crested messy chop at high frequencies & in storms!
+      // Horvath (2015) / Mitsuyasu frequency-, fetch- & storm-dependent directional spreading:
+      // Short-fetch bays & stormy seas are broad and 3D short-crested; longer-fetch seas focus slightly more,
+      // while distant groundswell remains cleaner and longer-crested underneath the chop!
       const ratioP = wMid / Math.max(0.35, omegaP);
+      const peakSpread = 2.45 + 1.35 * fetchNorm;
       const baseSpreadS =
         ratioP <= 1.0
-          ? clamp(4.2 * Math.pow(ratioP, 2.2), 1.15, 4.6)
-          : clamp(4.2 * Math.pow(ratioP, -1.75), 0.80, 4.6);
-      const mitsuyasuS = Math.max(0.75, baseSpreadS * (1.0 - stormConfusion * 0.28));
+          ? clamp(peakSpread * Math.pow(ratioP, 2.1), 1.1, peakSpread + 0.25)
+          : clamp(peakSpread * Math.pow(ratioP, -1.65), 0.80, peakSpread + 0.25);
+      const mitsuyasuS = Math.max(0.75, baseSpreadS * (1.0 - stormConfusion * 0.26));
 
       let sumW = 0;
       let sumSwellW = 0;
@@ -317,8 +320,9 @@ export class OceanWaveEngine {
         wDirWeights[s] = dW;
         sumW += dW;
 
+        // Groundswell trains stay longer-crested & more directionally coherent than local wind chop
         const cosS = Math.cos(bin.azimuthToRad - swellToRad);
-        const dS = cosS > 0 ? Math.pow(cosS, 4.2) : 0.0;
+        const dS = cosS > 0 ? Math.pow(cosS, 5.2) : 0.0;
         sDirWeights[s] = dS;
         sumSwellW += dS;
       }
@@ -555,8 +559,10 @@ export class OceanWaveEngine {
       comp.amplitude = amp;
       comp.kind = dynKind;
 
-      // Higher trochoidal steepness Q for wind-sea crests (capped per component so no single wave loops!)
-      const rawQ = (dynKind === 0 ? 1.18 * windSteepBoost : 0.64) * shallowSteepBoost;
+      // Fetch- & storm-aware trochoidal steepness Q (capped per component so no single wave loops!)
+      const fetchMaturity = smoothstep(6000, 140000, this.effFetchM);
+      const youngSteepScale = 1.10 - 0.18 * fetchMaturity;
+      const rawQ = (dynKind === 0 ? 1.12 * windSteepBoost * youngSteepScale : 0.56) * shallowSteepBoost;
       const maxSingleQ = k * amp > 1e-4 ? 0.55 / (k * amp) : rawQ;
       const baseQ = Math.min(rawQ, maxSingleQ, 1.48);
       comp.steepness = baseQ;
@@ -737,6 +743,22 @@ export class OceanWaveEngine {
       shoreNZ = frameU.east.z * nE + frameU.south.z * nS;
     }
 
+    // Local coastal lee sheltering: offshore winds blowing from land onto water create a calm fetch-limited lee band!
+    const localWindHere = this.windEngine.sampleWindAtDir(u, 10.0, simTimeSec);
+    const wTanE = Math.sin(localWindHere.toRad);
+    const wTanN = Math.cos(localWindHere.toRad);
+    const wTanX = frameU.east.x * wTanE + frameU.north.x * wTanN;
+    const wTanY = frameU.east.y * wTanE + frameU.north.y * wTanN;
+    const wTanZ = frameU.east.z * wTanE + frameU.north.z * wTanN;
+    let coastalLeeFactor = 1.0;
+    if (refractBlend > 0.01 && geo.coastSdf < 0 && geo.coastSdf > -220.0) {
+      // shoreN points from water toward land; offshore wind points opposite (-shoreN · wTan > 0)
+      const offshoreAlign = clamp(-(shoreNX * wTanX + shoreNY * wTanY + shoreNZ * wTanZ), 0, 1);
+      const nearCoastBand = smoothstep(-220.0, -6.0, geo.coastSdf);
+      coastalLeeFactor = 1.0 - offshoreAlign * nearCoastBand * 0.58;
+    }
+    const localWindMsHere = localWindHere.speedMs;
+
     // Wave-Current Interaction ("Wind Against Tide") including Tidal + Outflow + Ekman currents!
     const cur = this.sampleCurrentAtDir(u, simTimeSec);
     const cur3X = cur.vel3D.x;
@@ -755,7 +777,7 @@ export class OceanWaveEngine {
       const dz = this.gpuWaveDataA[b + 2];
       const kBase = this.gpuWaveDataA[b + 3];
 
-      let amp = this.gpuWaveDataB[b + 0] * shoreDamp;
+      let amp = this.gpuWaveDataB[b + 0] * shoreDamp * coastalLeeFactor;
       if (amp < 1e-5) continue;
       let Q = this.gpuWaveDataB[b + 1];
       const focusPhase = this.gpuWaveDataB[b + 2];
@@ -823,23 +845,42 @@ export class OceanWaveEngine {
       const s = Math.sin(theta);
       const c = Math.cos(theta);
 
-      // 2nd-Order Stokes crest sharpening + subtle leeward wind-wave asymmetry (sharper peaks, flatter troughs, zero loops!)
-      const stokes2 = Math.min(0.32 * k * amp, 0.22) * amp;
-      const theta2 = 2.0 * theta - 0.36;
-      const s2 = Math.sin(theta2);
-      const c2 = Math.cos(theta2);
+      // Physical Nonlinear Wave Shaping (Stokes 2nd-order in deep water -> Ruessink 2012 Ursell Cnoidal & Forward Pitch in shallows!)
+      const kdNL = Math.max(0.18, k * dSafe);
+      const ursell = (0.75 * amp * k) / (kdNL * kdNL * kdNL);
+      const shallowB =
+        ursell > 0.08
+          ? (0.28 / (1.0 + Math.exp((-0.38 - Math.log10(ursell)) / 0.62))) * smoothstep(26.0, 1.8, dSafe)
+          : 0.0;
+      const psi =
+        shallowB > 0.004
+          ? (Math.PI * 0.5) * (1.0 - Math.tanh(0.815 / Math.pow(Math.max(ursell, 0.05), 0.672)))
+          : 0.0;
+      const stokesSkew = clamp(0.36 * k * amp, 0, 0.18);
+      const windPush =
+        clamp(0.14 * k * amp * smoothstep(5.0, 18.0, localWindMsHere) * Math.max(0, tx * wTanX + ty * wTanY + tz * wTanZ), 0, 0.12);
+
+      const cos2 = 2.0 * c * c - 1.0;
+      const sin2 = 2.0 * s * c;
+      const harmSkew = stokesSkew + shallowB * Math.cos(psi);
+      const harmAsym = windPush + shallowB * Math.sin(psi);
+      const nlH = amp * (harmSkew * cos2 + harmAsym * sin2);
+      const nlSlopeFactor = 2.0 * (harmSkew * sin2 - harmAsym * cos2);
+
+      // Local shallow-water wavenumber slope contraction (waves steepen as c = sqrt(g*d) slows near shore!)
+      const kSlope = k * clamp(1.0 / Math.sqrt(Math.tanh(kdNL)), 1.0, 1.65);
 
       const qa = Q * amp;
-      dispH += amp * c + stokes2 * c2;
+      dispH += amp * c + nlH;
       dispTX -= tx * qa * s;
       dispTY -= ty * qa * s;
       dispTZ -= tz * qa * s;
 
-      // Exact Finite-Depth Linear Wave Orbital Velocity: u_h = A*omega*coth(k*d)*cos(theta), u_z = A*omega*sin(theta)
+      // Exact Finite-Depth Linear + 2nd-Harmonic Wave Orbital Velocity: u_h = A*omega*coth(k*d)*cos(theta), u_z = d(eta)/dt
       const kdEff = Math.max(0.24, k * dSafe);
       const cothKd = kdEff > 4.0 ? 1.0 : clamp(1.0 / Math.tanh(kdEff), 1.0, 3.2);
       const orbH = amp * omega * cothKd * c;
-      orbUp += amp * omega * s + 2.0 * stokes2 * omega * s2;
+      orbUp += amp * omega * (s + nlSlopeFactor * 0.5);
       orbTX += tx * orbH;
       orbTY += ty * orbH;
       orbTZ += tz * orbH;
@@ -856,8 +897,8 @@ export class OceanWaveEngine {
       stokesY += ty * stokesMag;
       stokesZ += tz * stokesMag;
 
-      const comp = k * qa * c + 1.35 * k * stokes2 * c2;
-      const trochoidSlope = (k * amp * s + 2.0 * k * stokes2 * s2) / Math.max(0.42, 1.0 - comp);
+      const comp = kSlope * qa * c + 1.15 * kSlope * nlH;
+      const trochoidSlope = (kSlope * amp * (s + nlSlopeFactor)) / Math.max(0.42, 1.0 - comp);
       slopeX += tx * trochoidSlope;
       slopeY += ty * trochoidSlope;
       slopeZ += tz * trochoidSlope;
@@ -888,6 +929,9 @@ export class OceanWaveEngine {
       compression += kSurf * surfAmp * 0.48 * cS * swashEnv;
     }
 
+    let impHeightSum = 0;
+    let impActiveEnergy = 0;
+    let impActiveCount = 0;
     for (let i = 0; i < MAX_IMPULSES; i++) {
       const b = i * 4;
       const str = this.gpuImpulseA[b + 3];
@@ -899,7 +943,7 @@ export class OceanWaveEngine {
 
       const cosAng = clamp(u.x * ix + u.y * iy + u.z * iz, -1, 1);
       const r = PLANET_RADIUS * Math.acos(cosAng);
-      const ringRadius = age * 6.5;
+      const ringRadius = age * 7.2;
       const bandWidth = 4.2 + age * 1.4;
       const diff = r - ringRadius;
       const env = Math.exp(-(diff * diff) / (bandWidth * bandWidth)) * Math.exp(-age * 0.28) / (1.0 + r * 0.045);
@@ -907,8 +951,12 @@ export class OceanWaveEngine {
 
       const kRing = 0.72;
       const ph = kRing * diff;
-      dispH += str * env * Math.cos(ph);
-      orbUp += str * env * kRing * 6.5 * Math.sin(ph);
+      const hThis = str * env * Math.cos(ph);
+      impHeightSum += hThis;
+      impActiveEnergy += Math.abs(hThis);
+      impActiveCount++;
+      dispH += hThis;
+      orbUp += str * env * kRing * 7.2 * Math.sin(ph);
 
       let rx = u.x - cosAng * ix;
       let ry = u.y - cosAng * iy;
@@ -923,6 +971,12 @@ export class OceanWaveEngine {
         slopeY -= ry * dhdr;
         slopeZ -= rz * dhdr;
       }
+    }
+    // Nonlinear clapotis crest boost when 2+ ripple rings constructively collide at the same spot!
+    if (impActiveCount >= 2 && impHeightSum > 0.12) {
+      const clapotisBoost = Math.min(0.45, impHeightSum * impActiveEnergy * 0.42);
+      dispH += clapotisBoost;
+      orbUp += clapotisBoost * 2.5;
     }
 
     // Iribarren Surf-Similarity Number xi = tan(beta) / sqrt(H0 / L0) + McCowan H/d > 0.78 Breaking Criterion!

@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { SeaSimulation } from '../sim/seaSimulation';
 import { MAX_LIGHTNING_FLASHES } from '../sim/lightningEngine';
 import { getCloudNoise3DTextures } from './cloudNoise3D';
+import { QualitySettings } from './perfProfiler';
 import {
   ATMOSPHERE_RADIUS,
   CLOUD_ALT_MAX,
@@ -13,6 +14,9 @@ export interface AtmospherePostPass {
   scene: THREE.Scene;
   camera: THREE.OrthographicCamera;
   material: THREE.ShaderMaterial;
+  compositeScene: THREE.Scene;
+  compositeCamera: THREE.OrthographicCamera;
+  compositeMaterial: THREE.ShaderMaterial;
   update: (
     sim: SeaSimulation,
     mainCamera: THREE.PerspectiveCamera,
@@ -23,7 +27,16 @@ export interface AtmospherePostPass {
     thermalTex: THREE.DataTexture,
     cloudDeckTex: THREE.DataTexture,
     cloudMetaTex: THREE.DataTexture,
-    cloudSpinRad: number
+    cloudSpinRad: number,
+    quality: QualitySettings,
+    splitOutput: boolean
+  ) => void;
+  updateComposite: (
+    colorTex: THREE.Texture,
+    depthTex: THREE.DepthTexture,
+    volumetricTex: THREE.Texture,
+    volWidth: number,
+    volHeight: number
   ) => void;
 }
 
@@ -73,6 +86,17 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
   uniform float uPressureRadii[6];
   uniform vec4 uLightningA[MAX_LIGHTNING]; // xyz=unit dir, w=liveIntensity
   uniform vec4 uLightningB[MAX_LIGHTNING]; // x=altM, y=isCloudToSea, z=radiusRad
+
+  // Live performance / quality uniforms (zero shader recompilation!)
+  uniform int uCloudSteps;
+  uniform int uAtmoSteps;
+  uniform int uNearSteps;
+  uniform int uSunSteps;
+  uniform float uEnableClouds;
+  uniform float uEnableNearFog;
+  uniform float uCloudDetail;
+  uniform float uFastShadow;
+  uniform float uSplitOutput;
 
   vec2 intersectSphere(vec3 ro, vec3 rd, float rad) {
     float b = dot(ro, rd);
@@ -175,20 +199,22 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
 
     // 1. Radius-Matched Cyclone Spiral Advection (compact hurricanes vs wide extratropical lows!)
     vec3 advU = u;
-    for (int i = 0; i < 6; i++) {
-      vec4 pc = uPressureCenters[i];
-      if (pc.w >= -0.15) continue;
-      float cosA = clamp(dot(u, pc.xyz), -1.0, 1.0);
-      float ang = acos(cosA);
-      float rad = max(uPressureRadii[i], 0.14);
-      if (ang > rad * 1.95) continue;
-      float falloff = exp(-pow(ang / (rad * 0.88), 2.0));
-      float hemiSign = pc.y >= 0.0 ? 1.0 : -1.0;
-      float twist = clamp(falloff * (-pc.w) * 0.72, 0.0, 0.94) * hemiSign;
-      vec3 k = pc.xyz;
-      float ct = cos(twist);
-      float st = sin(twist);
-      advU = advU * ct + cross(k, advU) * st + k * dot(k, advU) * (1.0 - ct);
+    if (detailed || uFastShadow < 0.5) {
+      for (int i = 0; i < 6; i++) {
+        vec4 pc = uPressureCenters[i];
+        if (pc.w >= -0.15) continue;
+        float cosA = clamp(dot(u, pc.xyz), -1.0, 1.0);
+        float ang = acos(cosA);
+        float rad = max(uPressureRadii[i], 0.14);
+        if (ang > rad * 1.95) continue;
+        float falloff = exp(-pow(ang / (rad * 0.88), 2.0));
+        float hemiSign = pc.y >= 0.0 ? 1.0 : -1.0;
+        float twist = clamp(falloff * (-pc.w) * 0.72, 0.0, 0.94) * hemiSign;
+        vec3 k = pc.xyz;
+        float ct = cos(twist);
+        float st = sin(twist);
+        advU = advU * ct + cross(k, advU) * st + k * dot(k, advU) * (1.0 - ct);
+      }
     }
 
     // Planetary cloud drift (gentle breeze overhead at sea level; locked to synoptic systems in Space Orbit)
@@ -361,6 +387,10 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
 
     vec2 hitAtmo = intersectSphere(ro, rd, ATMO_R);
     if (hitAtmo.y <= 0.0) {
+      if (uSplitOutput > 0.5) {
+        gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+      }
       gl_FragColor = vec4(sceneCol, 1.0);
       #include <tonemapping_fragment>
       #include <colorspace_fragment>
@@ -371,6 +401,10 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
     float tEnd = min(hitAtmo.y, sceneDist);
 
     if (tEnd <= tStart + 0.05) {
+      if (uSplitOutput > 0.5) {
+        gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+      }
       gl_FragColor = vec4(sceneCol, 1.0);
       #include <tonemapping_fragment>
       #include <colorspace_fragment>
@@ -382,8 +416,8 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
     // =========================================================================
     // 1. Crisp, Realistic Planetary Rayleigh/Mie Atmosphere (Locally Weather-Aware!)
     // =========================================================================
-    const int ATMO_STEPS = 12;
-    float atmoDt = (tEnd - tStart) / float(ATMO_STEPS);
+    int atmoStepCount = clamp(uAtmoSteps, 4, 12);
+    float atmoDt = (tEnd - tStart) / float(atmoStepCount);
     float cosSun = dot(rd, uSunDir);
     float cosMoon = dot(rd, uMoonDir);
     float phaseR = 0.75 * (1.0 + cosSun * cosSun);
@@ -405,7 +439,8 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
     float rCam = length(ro);
     bool belowCloudTop = rCam < uCloudRMax + 220.0;
 
-    for (int i = 0; i < ATMO_STEPS; i++) {
+    for (int i = 0; i < 12; i++) {
+      if (i >= atmoStepCount) break;
       float t = tStart + (float(i) + ign) * atmoDt;
       vec3 p = ro + rd * t;
       float rP = length(p);
@@ -442,15 +477,16 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
     }
 
     // 1C. Dedicated High-Resolution Near-Surface Volumetric March for Sea-Fog, Arctic Sea Smoke, Radiation Fog & Rain/Snow Curtains
-    if (belowCloudTop) {
+    if (belowCloudTop && uEnableNearFog > 0.5) {
       vec2 hitNear = intersectSphere(ro, rd, PLANET_R + 142.0);
       if (hitNear.y > 0.0) {
         float nStart = max(tStart, max(0.0, hitNear.x));
         float nEnd = min(tEnd, min(hitNear.y, nStart + 1500.0));
         if (nEnd > nStart + 2.0) {
-          const int NEAR_STEPS = 16;
-          float nDt = (nEnd - nStart) / float(NEAR_STEPS);
-          for (int j = 0; j < NEAR_STEPS; j++) {
+          int nearStepCount = clamp(uNearSteps, 4, 16);
+          float nDt = (nEnd - nStart) / float(nearStepCount);
+          for (int j = 0; j < 16; j++) {
+            if (j >= nearStepCount) break;
             float tN = nStart + (float(j) + ign) * nDt;
             vec3 pN = ro + rd * tN;
             float rN = length(pN);
@@ -539,12 +575,12 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
       }
     }
 
-    if (cEnd > cStart + 1.5 && cStart < tEnd) {
+    if (uEnableClouds > 0.5 && cEnd > cStart + 1.5 && cStart < tEnd) {
       cEnd = min(cEnd, tEnd);
       cEnd = min(cEnd, cStart + 1500.0);
 
-      const int CLOUD_STEPS = 48;
-      float cDt = (cEnd - cStart) / float(CLOUD_STEPS);
+      int cloudStepCount = clamp(uCloudSteps, 8, 48);
+      float cDt = (cEnd - cStart) / float(cloudStepCount);
       float shellThick = max(uCloudRMax - uCloudRMin, 1.0);
       float pFwd0 = hgPhase(cosSun, 0.72);
       float pBck0 = hgPhase(cosSun, -0.26);
@@ -553,19 +589,21 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
       float phase2 = 0.25 / PI;
       float fwdSun = smoothstep(-0.2, 0.85, cosSun);
       float moonPhaseFn = 0.45 + 1.15 * mix(hgPhase(cosMoon, 0.45), 0.25 / PI, 0.5);
+      bool useDetail = uCloudDetail > 0.5;
 
       bool wasEmpty = true;
 
-      for (int i = 0; i < CLOUD_STEPS; i++) {
+      for (int i = 0; i < 48; i++) {
+        if (i >= cloudStepCount) break;
         float t = cStart + (float(i) + ign) * cDt;
         vec3 p = ro + rd * t;
         vec4 wx;
         vec4 ex;
         float stepHaloW;
-        float dens = sampleSphericalCloud(p, true, wx, ex, stepHaloW);
+        float dens = sampleSphericalCloud(p, useDetail, wx, ex, stepHaloW);
 
         if (dens > 0.004) {
-          if (wasEmpty && i > 0) {
+          if (useDetail && wasEmpty && i > 0) {
             vec4 hWx;
             vec4 hEx;
             float dummyH;
@@ -605,11 +643,28 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
           float dH;
           float sunLightE = 0.0;
           if (sunVis > 0.002) {
-            float lDensSun = sampleSphericalCloud(p + uSunDir * (shellThick * 0.065), false, dWx, dEx, dH) * 0.35
-                           + sampleSphericalCloud(p + uSunDir * (shellThick * 0.165), false, dWx, dEx, dH) * 0.65
-                           + sampleSphericalCloud(p + uSunDir * (shellThick * 0.340), false, dWx, dEx, dH) * 0.95
-                           + sampleSphericalCloud(p + uSunDir * (shellThick * 0.620), false, dWx, dEx, dH) * 1.15
-                           + sampleSphericalCloud(p + uSunDir * (shellThick * 1.020), false, dWx, dEx, dH) * 1.25;
+            float lDensSun = 0.0;
+            if (uSunSteps >= 5) {
+              lDensSun = sampleSphericalCloud(p + uSunDir * (shellThick * 0.065), false, dWx, dEx, dH) * 0.35
+                       + sampleSphericalCloud(p + uSunDir * (shellThick * 0.165), false, dWx, dEx, dH) * 0.65
+                       + sampleSphericalCloud(p + uSunDir * (shellThick * 0.340), false, dWx, dEx, dH) * 0.95
+                       + sampleSphericalCloud(p + uSunDir * (shellThick * 0.620), false, dWx, dEx, dH) * 1.15
+                       + sampleSphericalCloud(p + uSunDir * (shellThick * 1.020), false, dWx, dEx, dH) * 1.25;
+            } else if (uSunSteps == 4) {
+              lDensSun = sampleSphericalCloud(p + uSunDir * (shellThick * 0.080), false, dWx, dEx, dH) * 0.65
+                       + sampleSphericalCloud(p + uSunDir * (shellThick * 0.220), false, dWx, dEx, dH) * 1.00
+                       + sampleSphericalCloud(p + uSunDir * (shellThick * 0.480), false, dWx, dEx, dH) * 1.25
+                       + sampleSphericalCloud(p + uSunDir * (shellThick * 0.900), false, dWx, dEx, dH) * 1.45;
+            } else if (uSunSteps == 3) {
+              lDensSun = sampleSphericalCloud(p + uSunDir * (shellThick * 0.100), false, dWx, dEx, dH) * 1.00
+                       + sampleSphericalCloud(p + uSunDir * (shellThick * 0.360), false, dWx, dEx, dH) * 1.55
+                       + sampleSphericalCloud(p + uSunDir * (shellThick * 0.820), false, dWx, dEx, dH) * 1.80;
+            } else if (uSunSteps == 2) {
+              lDensSun = sampleSphericalCloud(p + uSunDir * (shellThick * 0.140), false, dWx, dEx, dH) * 1.65
+                       + sampleSphericalCloud(p + uSunDir * (shellThick * 0.580), false, dWx, dEx, dH) * 2.70;
+            } else {
+              lDensSun = sampleSphericalCloud(p + uSunDir * (shellThick * 0.280), false, dWx, dEx, dH) * 4.00;
+            }
             float tauS = lDensSun * sigmaSun;
             float msS = exp(-tauS) * (0.45 + 2.4 * phase0)
                       + aOct * exp(-tauS * 0.42) * (0.45 + 2.1 * phase1)
@@ -622,12 +677,14 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
           float moonLightE = 0.0;
           if (moonF > 0.005) {
             float lDensMoon = sampleSphericalCloud(p + uMoonDir * (shellThick * 0.16), false, dWx, dEx, dH) * 0.85
-                            + sampleSphericalCloud(p + uMoonDir * (shellThick * 0.52), false, dWx, dEx, dH) * 1.35;
+                            + (uSunSteps >= 3 ? sampleSphericalCloud(p + uMoonDir * (shellThick * 0.52), false, dWx, dEx, dH) * 1.35 : dens * 0.85);
             float tauM = lDensMoon * sigmaSun * 0.85;
             moonLightE = (exp(-tauM) + 0.42 * exp(-tauM * 0.35)) * moonPhaseFn;
           }
 
-          float upDens = sampleSphericalCloud(p + uP * (shellThick * 0.26), false, dWx, dEx, dH);
+          float upDens = useDetail
+            ? sampleSphericalCloud(p + uP * (shellThick * 0.26), false, dWx, dEx, dH)
+            : dens * 0.55;
 
           vec3 fairAlbedo  = vec3(0.98, 0.98, 0.99);
           vec3 stratAlbedo = vec3(0.62, 0.67, 0.74);
@@ -714,9 +771,62 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
       }
     }
 
-    vec3 sceneWithRain = sceneCol * rainTrans + rainScatter;
-    vec3 litScene = sceneWithRain * (atmoTrans * cloudTrans);
-    vec3 finalCol = litScene + cloudScatter + atmoColor * (0.30 + 0.70 * cloudTrans) * nearClear;
+    float totalTrans = rainTrans * atmoTrans * cloudTrans;
+    vec3 totalScatter = rainScatter * (atmoTrans * cloudTrans)
+                      + cloudScatter
+                      + atmoColor * (0.30 + 0.70 * cloudTrans) * nearClear;
+
+    if (uSplitOutput > 0.5) {
+      gl_FragColor = vec4(totalScatter, totalTrans);
+      return;
+    }
+
+    vec3 finalCol = sceneCol * totalTrans + totalScatter;
+    gl_FragColor = vec4(finalCol, 1.0);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+  }
+`;
+
+const COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
+  precision highp float;
+
+  varying vec2 vUv;
+
+  uniform sampler2D tColor;
+  uniform sampler2D tDepth;
+  uniform sampler2D tVolumetric;
+  uniform vec2 uVolTexel;
+
+  void main() {
+    vec3 sceneCol = texture2D(tColor, vUv).rgb;
+    float centerDepth = texture2D(tDepth, vUv).r;
+    bool centerSky = centerDepth >= 0.99998;
+
+    // 4-tap depth-aware bilateral upsample prevents sky/cloud halos around foreground masts & landmarks!
+    vec2 halfT = uVolTexel * 0.5;
+    vec2 uv0 = clamp(vUv + vec2(-halfT.x, -halfT.y), vec2(0.001), vec2(0.999));
+    vec2 uv1 = clamp(vUv + vec2( halfT.x, -halfT.y), vec2(0.001), vec2(0.999));
+    vec2 uv2 = clamp(vUv + vec2(-halfT.x,  halfT.y), vec2(0.001), vec2(0.999));
+    vec2 uv3 = clamp(vUv + vec2( halfT.x,  halfT.y), vec2(0.001), vec2(0.999));
+
+    float d0 = texture2D(tDepth, uv0).r;
+    float d1 = texture2D(tDepth, uv1).r;
+    float d2 = texture2D(tDepth, uv2).r;
+    float d3 = texture2D(tDepth, uv3).r;
+
+    float w0 = exp(-abs(d0 - centerDepth) * (centerSky ? 1800.0 : 420.0)) + 0.001;
+    float w1 = exp(-abs(d1 - centerDepth) * (centerSky ? 1800.0 : 420.0)) + 0.001;
+    float w2 = exp(-abs(d2 - centerDepth) * (centerSky ? 1800.0 : 420.0)) + 0.001;
+    float w3 = exp(-abs(d3 - centerDepth) * (centerSky ? 1800.0 : 420.0)) + 0.001;
+
+    vec4 v0 = texture2D(tVolumetric, uv0);
+    vec4 v1 = texture2D(tVolumetric, uv1);
+    vec4 v2 = texture2D(tVolumetric, uv2);
+    vec4 v3 = texture2D(tVolumetric, uv3);
+
+    vec4 vol = (v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3) / (w0 + w1 + w2 + w3);
+    vec3 finalCol = sceneCol * vol.a + vol.rgb;
 
     gl_FragColor = vec4(finalCol, 1.0);
     #include <tonemapping_fragment>
@@ -773,6 +883,15 @@ export function createAtmospherePostPass(): AtmospherePostPass {
       uLightningB: {
         value: Array.from({ length: MAX_LIGHTNING_FLASHES }, () => new THREE.Vector4(180, 0, 0.08, 0)),
       },
+      uCloudSteps: { value: 24 },
+      uAtmoSteps: { value: 8 },
+      uNearSteps: { value: 8 },
+      uSunSteps: { value: 3 },
+      uEnableClouds: { value: 1.0 },
+      uEnableNearFog: { value: 1.0 },
+      uCloudDetail: { value: 1.0 },
+      uFastShadow: { value: 1.0 },
+      uSplitOutput: { value: 0.0 },
     },
   });
 
@@ -780,10 +899,31 @@ export function createAtmospherePostPass(): AtmospherePostPass {
   quad.frustumCulled = false;
   scene.add(quad);
 
+  const compositeScene = new THREE.Scene();
+  const compositeCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  const compositeMaterial = new THREE.ShaderMaterial({
+    vertexShader: POST_VERTEX_SHADER,
+    fragmentShader: COMPOSITE_FRAGMENT_SHADER,
+    depthWrite: false,
+    depthTest: false,
+    uniforms: {
+      tColor: { value: null },
+      tDepth: { value: null },
+      tVolumetric: { value: null },
+      uVolTexel: { value: new THREE.Vector2(1 / 640, 1 / 360) },
+    },
+  });
+  const compositeQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), compositeMaterial);
+  compositeQuad.frustumCulled = false;
+  compositeScene.add(compositeQuad);
+
   return {
     scene,
     camera,
     material,
+    compositeScene,
+    compositeCamera,
+    compositeMaterial,
     update(
       sim,
       mainCamera,
@@ -794,7 +934,9 @@ export function createAtmospherePostPass(): AtmospherePostPass {
       thermalTex,
       cloudDeckTex,
       cloudMetaTex,
-      cloudSpinRad
+      cloudSpinRad,
+      quality,
+      splitOutput
     ) {
       const u = material.uniforms;
       const atmo = sim.getAtmosphere();
@@ -815,6 +957,16 @@ export function createAtmospherePostPass(): AtmospherePostPass {
       u.uHaze.value = atmo.haze;
       u.uCloudSpin.value = cloudSpinRad;
       u.uSimTime.value = sim.simTimeSec;
+
+      u.uCloudSteps.value = quality.cloudSteps;
+      u.uAtmoSteps.value = quality.atmoSteps;
+      u.uNearSteps.value = quality.nearSteps;
+      u.uSunSteps.value = quality.sunSteps;
+      u.uEnableClouds.value = quality.enableClouds ? 1.0 : 0.0;
+      u.uEnableNearFog.value = quality.enableNearVolumetrics ? 1.0 : 0.0;
+      u.uCloudDetail.value = quality.cloudDetail ? 1.0 : 0.0;
+      u.uFastShadow.value = quality.fastCloudShadow ? 1.0 : 0.0;
+      u.uSplitOutput.value = splitOutput ? 1.0 : 0.0;
 
       const camAlt = Math.max(0, mainCamera.position.length() - PLANET_RADIUS);
       const tOrb = Math.min(1, Math.max(0, (camAlt - 650) / 1850));
@@ -846,6 +998,13 @@ export function createAtmospherePostPass(): AtmospherePostPass {
         lA[i].set(srcLA[b], srcLA[b + 1], srcLA[b + 2], srcLA[b + 3]);
         lB[i].set(srcLB[b], srcLB[b + 1], srcLB[b + 2], srcLB[b + 3]);
       }
+    },
+    updateComposite(colorTex, depthTex, volumetricTex, volWidth, volHeight) {
+      const cu = compositeMaterial.uniforms;
+      cu.tColor.value = colorTex;
+      cu.tDepth.value = depthTex;
+      cu.tVolumetric.value = volumetricTex;
+      (cu.uVolTexel.value as THREE.Vector2).set(1 / Math.max(1, volWidth), 1 / Math.max(1, volHeight));
     },
   };
 }

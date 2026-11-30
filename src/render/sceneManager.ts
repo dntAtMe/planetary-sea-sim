@@ -5,15 +5,24 @@ import { createOceanSystem, OceanSystem } from './oceanShader';
 import { createTerrainSystem, TerrainSystem } from './terrainShader';
 import { createAtmospherePostPass, AtmospherePostPass } from './atmosphereShell';
 import { createFoamAdvectionBuffer, FoamAdvectionBuffer } from './foamBuffer';
+import { createRippleWaveBuffer, RippleWaveBuffer } from './rippleBuffer';
 import { createOverlaySystem, OverlayFlags, OverlaySystem } from './overlays';
 import { createWorldLandmarksSystem, WorldLandmarksSystem } from './worldLandmarks';
 import { StormAudioEngine } from './stormAudio';
 import { ExposureTintMode, MotionDebugMode, MotionDebugSystem } from './motionDebugPass';
+import {
+  PerfProfiler,
+  QualityPresetId,
+  QualitySettings,
+  buildPresetSettings,
+  loadSavedQualitySettings,
+  saveQualitySettings,
+} from './perfProfiler';
 import { clamp } from '../sim/noise';
 import { PLANET_RADIUS, getTangentFrame, normalize3 } from '../sim/planetMath';
 import { Vec3 } from '../sim/types';
 
-export type { ExposureTintMode, MotionDebugMode };
+export type { ExposureTintMode, MotionDebugMode, QualityPresetId, QualitySettings };
 export type CameraMode = 'orbit' | 'hull' | 'helm' | 'fly' | 'clouds' | 'stratosphere' | 'planet';
 export type InteractionTool = 'look' | 'splash' | 'drifter' | 'probe';
 
@@ -32,8 +41,14 @@ export class SceneManager {
   private readonly thermalTexture: THREE.DataTexture;
   private lastThermalTexVersion = -1;
   private readonly foamBuffer: FoamAdvectionBuffer;
+  private readonly rippleBuffer: RippleWaveBuffer;
   public readonly audio: StormAudioEngine;
   public readonly motionDebug: MotionDebugSystem;
+  public readonly perf: PerfProfiler;
+  public quality: QualitySettings;
+  private qualityListeners: Array<(q: QualitySettings) => void> = [];
+  private foamFrameTick = 0;
+  private foamAccumDt = 0;
   private pendingSnapshot = false;
   private readonly spaceSky: SpaceSkySystem;
   private readonly ocean: OceanSystem;
@@ -42,13 +57,18 @@ export class SceneManager {
   private readonly atmospherePass: AtmospherePostPass;
   private readonly overlays: OverlaySystem;
 
-  // Offscreen HDR + Hardware DepthTexture targets (Seabed Refraction Pass 1A -> Full Scene Pass 1B -> Atmosphere Pass 2)
+  // Offscreen HDR + Hardware DepthTexture targets (Seabed Pass 1A -> Scene Pass 1B -> Volumetric Pass 2A -> Composite Pass 2B)
   private seabedTarget: THREE.WebGLRenderTarget;
   private seabedDepthTexture: THREE.DepthTexture;
   private sceneTarget: THREE.WebGLRenderTarget;
   private depthTexture: THREE.DepthTexture;
+  private volTarget: THREE.WebGLRenderTarget;
   private bufWidth = 1280;
   private bufHeight = 720;
+  private seabedBufWidth = 640;
+  private seabedBufHeight = 360;
+  private cloudBufWidth = 640;
+  private cloudBufHeight = 360;
 
   private readonly sunLight: THREE.DirectionalLight;
   private readonly hemiLight: THREE.HemisphereLight;
@@ -102,25 +122,38 @@ export class SceneManager {
     this.flyPos.set(sim.focusDir.x, sim.focusDir.y, sim.focusDir.z).multiplyScalar(PLANET_RADIUS + 90);
     this.flyPrevUp.set(sim.focusDir.x, sim.focusDir.y, sim.focusDir.z).normalize();
 
+    this.quality = loadSavedQualitySettings();
+
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: false, // DepthTexture post-pass resolves clean full-DPR image
       powerPreference: 'high-performance',
     });
-    const dpr = Math.min(window.devicePixelRatio, 2);
-    this.renderer.setPixelRatio(dpr);
+    const renderScale = this.quality.renderScale;
+    this.renderer.setPixelRatio(renderScale);
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.02;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.info.autoReset = false;
 
-    const bufW = Math.max(1, Math.floor(window.innerWidth * dpr));
-    const bufH = Math.max(1, Math.floor(window.innerHeight * dpr));
+    const bufW = Math.max(1, Math.floor(window.innerWidth * renderScale));
+    const bufH = Math.max(1, Math.floor(window.innerHeight * renderScale));
     this.bufWidth = bufW;
     this.bufHeight = bufH;
 
-    this.seabedDepthTexture = new THREE.DepthTexture(bufW, bufH, THREE.UnsignedIntType);
-    this.seabedTarget = new THREE.WebGLRenderTarget(bufW, bufH, {
+    const sbW = Math.max(1, Math.floor(bufW * this.quality.seabedResScale));
+    const sbH = Math.max(1, Math.floor(bufH * this.quality.seabedResScale));
+    this.seabedBufWidth = sbW;
+    this.seabedBufHeight = sbH;
+
+    const clW = Math.max(1, Math.floor(bufW * this.quality.cloudResScale));
+    const clH = Math.max(1, Math.floor(bufH * this.quality.cloudResScale));
+    this.cloudBufWidth = clW;
+    this.cloudBufHeight = clH;
+
+    this.seabedDepthTexture = new THREE.DepthTexture(sbW, sbH, THREE.UnsignedIntType);
+    this.seabedTarget = new THREE.WebGLRenderTarget(sbW, sbH, {
       type: THREE.HalfFloatType,
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
@@ -136,6 +169,16 @@ export class SceneManager {
       depthBuffer: true,
       depthTexture: this.depthTexture,
     });
+
+    this.volTarget = new THREE.WebGLRenderTarget(clW, clH, {
+      type: THREE.HalfFloatType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: false,
+    });
+
+    this.perf = new PerfProfiler(this.renderer);
+    this.perf.setBufferSizes(bufW, bufH, clW, clH, sbW, sbH);
 
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(56, window.innerWidth / window.innerHeight, 0.35, 36000);
@@ -233,6 +276,7 @@ export class SceneManager {
     this.lastThermalTexVersion = th.thermalTexVersion;
 
     this.foamBuffer = createFoamAdvectionBuffer();
+    this.rippleBuffer = createRippleWaveBuffer();
 
     this.sunLight = new THREE.DirectionalLight(0xfff4e0, 2.35);
     this.hemiLight = new THREE.HemisphereLight(0x8ec5f5, 0x243b4d, 1.25);
@@ -282,21 +326,68 @@ export class SceneManager {
     }
   }
 
+  public onQualityChange(cb: (q: QualitySettings) => void): void {
+    this.qualityListeners.push(cb);
+  }
+
+  public applyQualityPreset(preset: Exclude<QualityPresetId, 'custom'>): void {
+    this.quality = buildPresetSettings(preset);
+    this.applyBufferSizing();
+    saveQualitySettings(this.quality);
+    for (const cb of this.qualityListeners) cb(this.quality);
+  }
+
+  public updateQuality(patch: Partial<QualitySettings>): void {
+    const prevRenderScale = this.quality.renderScale;
+    const prevCloudScale = this.quality.cloudResScale;
+    const prevSeabedScale = this.quality.seabedResScale;
+    this.quality = {
+      ...this.quality,
+      ...patch,
+      preset: patch.preset ?? 'custom',
+    };
+    if (
+      this.quality.renderScale !== prevRenderScale ||
+      this.quality.cloudResScale !== prevCloudScale ||
+      this.quality.seabedResScale !== prevSeabedScale
+    ) {
+      this.applyBufferSizing();
+    }
+    saveQualitySettings(this.quality);
+    for (const cb of this.qualityListeners) cb(this.quality);
+  }
+
+  public applyBufferSizing(): void {
+    const scale = clamp(this.quality.renderScale, 0.4, 2.0);
+    this.camera.aspect = window.innerWidth / window.innerHeight;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(scale);
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+
+    const bufW = Math.max(1, Math.floor(window.innerWidth * scale));
+    const bufH = Math.max(1, Math.floor(window.innerHeight * scale));
+    const sbW = Math.max(1, Math.floor(bufW * clamp(this.quality.seabedResScale, 0.25, 1.0)));
+    const sbH = Math.max(1, Math.floor(bufH * clamp(this.quality.seabedResScale, 0.25, 1.0)));
+    const clW = Math.max(1, Math.floor(bufW * clamp(this.quality.cloudResScale, 0.25, 1.0)));
+    const clH = Math.max(1, Math.floor(bufH * clamp(this.quality.cloudResScale, 0.25, 1.0)));
+
+    this.bufWidth = bufW;
+    this.bufHeight = bufH;
+    this.seabedBufWidth = sbW;
+    this.seabedBufHeight = sbH;
+    this.cloudBufWidth = clW;
+    this.cloudBufHeight = clH;
+
+    this.seabedTarget.setSize(sbW, sbH);
+    this.sceneTarget.setSize(bufW, bufH);
+    this.volTarget.setSize(clW, clH);
+    this.motionDebug.resize(bufW, bufH);
+    this.perf.setBufferSizes(bufW, bufH, clW, clH, sbW, sbH);
+  }
+
   private bindEvents(canvas: HTMLCanvasElement): void {
     window.addEventListener('resize', () => {
-      const dpr = Math.min(window.devicePixelRatio, 2);
-      this.camera.aspect = window.innerWidth / window.innerHeight;
-      this.camera.updateProjectionMatrix();
-      this.renderer.setPixelRatio(dpr);
-      this.renderer.setSize(window.innerWidth, window.innerHeight);
-
-      const bufW = Math.max(1, Math.floor(window.innerWidth * dpr));
-      const bufH = Math.max(1, Math.floor(window.innerHeight * dpr));
-      this.bufWidth = bufW;
-      this.bufHeight = bufH;
-      this.seabedTarget.setSize(bufW, bufH);
-      this.sceneTarget.setSize(bufW, bufH);
-      this.motionDebug.resize(bufW, bufH);
+      this.applyBufferSizing();
     });
 
     canvas.addEventListener('pointerdown', (e) => {
@@ -396,6 +487,9 @@ export class SceneManager {
       else if (e.code === 'KeyT') { yc.autoTrim = !yc.autoTrim; }
       else if (e.code === 'KeyV') {
         this.setCameraMode(this.cameraMode === 'helm' ? 'hull' : 'helm');
+      } else if (e.code === 'F3') {
+        e.preventDefault();
+        this.perf.visible = !this.perf.visible;
       } else if (e.code === 'F8') {
         e.preventDefault();
         this.motionDebug.setMode(this.motionDebug.mode === 'off' ? 'split' : 'off');
@@ -813,8 +907,30 @@ export class SceneManager {
       this.lastThermalTexVersion = this.sim.temperature.thermalTexVersion;
     }
 
+    // Step 2D Wave-Equation Interactive Ripple Buffer (wave-wave interference + shoreline/hull reflections!)
+    if (camAlt < 750) {
+      this.rippleBuffer.update(this.renderer, this.sim, this.geoTexture, simVisualDt);
+    }
+
     // Step persistent Ping-Pong GPU Foam & Wake Advection Buffer (freezes on Pause, scales with time!)
-    this.foamBuffer.update(this.renderer, this.sim, simVisualDt);
+    this.foamAccumDt += simVisualDt;
+    this.foamFrameTick++;
+    const foamStepDue = this.quality.enableFoamPass && this.foamFrameTick >= Math.max(1, this.quality.foamInterval);
+    if (foamStepDue) {
+      this.perf.beginGpuPass('foam');
+      this.foamBuffer.update(
+        this.renderer,
+        this.sim,
+        this.foamAccumDt,
+        this.rippleBuffer.getTexture(),
+        this.rippleBuffer.worldSpanM
+      );
+      this.perf.endGpuPass('foam');
+      this.foamAccumDt = 0;
+      this.foamFrameTick = 0;
+    } else {
+      this.perf.recordZeroPass('foam');
+    }
 
     this.spaceSky.update(atmo);
     this.terrain.update(this.sim, this.weatherTexture, this.cloudSpinRad);
@@ -860,13 +976,18 @@ export class SceneManager {
     // Pass 1A: Render terrain, shallow seabed AND 3D coastal landmarks/seawalls/piers into seabedTarget
     // so oceanShader gets millimeter-accurate water thickness for refraction, caustics & zero-clip contact foam!
     // Threshold (680m) strictly covers oceanShader's seabed sampling cutoff (640m) to avoid stale frozen frames.
-    if (camAlt < 680) {
+    const runSeabed = this.quality.enableSeabedPass && camAlt < 680;
+    if (runSeabed) {
+      this.perf.beginGpuPass('seabed');
       this.ocean.mesh.visible = false;
       this.overlays.group.visible = false;
       this.renderer.setRenderTarget(this.seabedTarget);
       this.renderer.render(this.scene, this.camera);
       this.ocean.mesh.visible = true;
       this.overlays.group.visible = true;
+      this.perf.endGpuPass('seabed');
+    } else {
+      this.perf.recordZeroPass('seabed');
     }
 
     this.ocean.update(
@@ -877,19 +998,27 @@ export class SceneManager {
       this.thermalTexture,
       this.foamBuffer.getTexture(),
       this.foamBuffer.worldSpanM,
+      this.rippleBuffer.getTexture(),
+      this.rippleBuffer.worldSpanM,
       this.seabedTarget.texture,
       this.seabedDepthTexture,
       this.bufWidth,
       this.bufHeight,
       this.cloudSpinRad,
-      simVisualDt
+      simVisualDt,
+      runSeabed,
+      this.quality.enableOceanCaustics
     );
 
     // Pass 1B: Render space, planet terrain, spherical ocean, landmarks, sailboat & buoys into HDR + DepthTexture
+    this.perf.beginGpuPass('scene');
     this.renderer.setRenderTarget(this.sceneTarget);
     this.renderer.render(this.scene, this.camera);
+    this.perf.endGpuPass('scene');
 
-    // Pass 2: Composite exact depth-tested Rayleigh atmosphere + 3D volumetric 3-deck WMO clouds + lightning + fog!
+    // Pass 2: Depth-tested Rayleigh atmosphere + 3D volumetric 3-deck WMO clouds + lightning + fog!
+    // When cloudResScale < 1, raymarch at lower resolution into volTarget and depth-aware upsample onto full-res scene!
+    const useSplitVolumetric = this.quality.cloudResScale < 0.99;
     this.atmospherePass.update(
       this.sim,
       this.camera,
@@ -900,11 +1029,38 @@ export class SceneManager {
       this.thermalTexture,
       this.cloudDeckTexture,
       this.cloudMetaTexture,
-      this.cloudSpinRad
+      this.cloudSpinRad,
+      this.quality,
+      useSplitVolumetric
     );
-    if (this.motionDebug.isActive()) {
-      this.renderer.setRenderTarget(this.motionDebug.liveFrameTarget);
+
+    const finalTarget = this.motionDebug.isActive() ? this.motionDebug.liveFrameTarget : null;
+    if (useSplitVolumetric) {
+      this.perf.beginGpuPass('atmo');
+      this.renderer.setRenderTarget(this.volTarget);
       this.renderer.render(this.atmospherePass.scene, this.atmospherePass.camera);
+      this.perf.endGpuPass('atmo');
+
+      this.perf.beginGpuPass('composite');
+      this.atmospherePass.updateComposite(
+        this.sceneTarget.texture,
+        this.depthTexture,
+        this.volTarget.texture,
+        this.cloudBufWidth,
+        this.cloudBufHeight
+      );
+      this.renderer.setRenderTarget(finalTarget);
+      this.renderer.render(this.atmospherePass.compositeScene, this.atmospherePass.compositeCamera);
+      this.perf.endGpuPass('composite');
+    } else {
+      this.perf.beginGpuPass('atmo');
+      this.renderer.setRenderTarget(finalTarget);
+      this.renderer.render(this.atmospherePass.scene, this.atmospherePass.camera);
+      this.perf.endGpuPass('atmo');
+      this.perf.recordZeroPass('composite');
+    }
+
+    if (this.motionDebug.isActive()) {
       this.motionDebug.renderComposite(
         this.renderer,
         this.sim,
@@ -913,9 +1069,6 @@ export class SceneManager {
         simVisualDt,
         camAlt
       );
-    } else {
-      this.renderer.setRenderTarget(null);
-      this.renderer.render(this.atmospherePass.scene, this.atmospherePass.camera);
     }
 
     if (this.pendingSnapshot) {

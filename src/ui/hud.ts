@@ -1,5 +1,12 @@
 import { SeaSimulation } from '../sim/seaSimulation';
-import { CameraMode, InteractionTool, MotionDebugMode, SceneManager } from '../render/sceneManager';
+import {
+  CameraMode,
+  InteractionTool,
+  MotionDebugMode,
+  QualityPresetId,
+  QualitySettings,
+  SceneManager,
+} from '../render/sceneManager';
 import { BALTIC_PRESETS } from '../sim/balticGeography';
 import { BoatClassId, ReefLevel } from '../sim/sailing/boatSpecs';
 import { AutopilotMode } from '../sim/sailing/yachtPhysics';
@@ -50,6 +57,11 @@ export class NauticalHud {
   private timeSliderActive = false;
   private sailTrimExpanded = true;
   private sheetSliderActive = false;
+  private hudAccumSec = 0;
+  private perfAccumSec = 0;
+  private perfSweepRunning = false;
+  private perfSparkCanvas: HTMLCanvasElement | null = null;
+  private perfSparkCtx: CanvasRenderingContext2D | null = null;
 
   constructor(root: HTMLElement, sim: SeaSimulation, sceneMgr: SceneManager) {
     this.root = root;
@@ -75,6 +87,8 @@ export class NauticalHud {
 
     this.bindInteractions();
     this.syncControlsFromSim();
+    this.syncQualityUi(this.sceneMgr.quality);
+    this.sceneMgr.onQualityChange((q) => this.syncQualityUi(q));
   }
 
   private buildDom(): void {
@@ -134,7 +148,93 @@ export class NauticalHud {
             <span class="tele-label">Air / Sea Temp (SST)</span>
             <span class="tele-value warm" id="tele-temp">18.2°C / 16.5°C</span>
           </div>
+          <button class="perf-pill-btn" id="btn-perf-pill" title="Toggle Live Performance Profiler & Pass Isolation (F3)">
+            <span id="tele-fps-val" class="perf-fps-good">-- FPS</span>
+            <span class="perf-preset-tag" id="tele-quality-tag">MED</span>
+          </button>
         </div>
+      </div>
+
+      <!-- Floating F3 Performance Profiler & Pass Isolation Overlay -->
+      <div class="hud-panel perf-overlay" id="perf-overlay">
+        <div class="perf-header">
+          <div class="perf-title">⚡ Perf Profiler (F3)</div>
+          <div style="display:flex;gap:4px;">
+            <button class="icon-btn" id="btn-perf-sweep" title="Benchmark Low / Medium / High / Ultra presets (2s each)">Sweep</button>
+            <button class="icon-btn" id="btn-perf-copy" title="Copy current profiler snapshot & quality settings as JSON">JSON</button>
+            <button class="icon-btn" id="btn-perf-close" title="Hide profiler (F3)">✕</button>
+          </div>
+        </div>
+
+        <div class="perf-summary-grid">
+          <div class="perf-stat-box">
+            <span class="perf-stat-label">FPS</span>
+            <span class="perf-stat-val perf-fps-good" id="perf-fps">--</span>
+          </div>
+          <div class="perf-stat-box">
+            <span class="perf-stat-label">1% Low</span>
+            <span class="perf-stat-val" id="perf-1pct">--</span>
+          </div>
+          <div class="perf-stat-box">
+            <span class="perf-stat-label">Frame</span>
+            <span class="perf-stat-val" id="perf-frame-ms">-- ms</span>
+          </div>
+          <div class="perf-stat-box">
+            <span class="perf-stat-label">p95</span>
+            <span class="perf-stat-val" id="perf-p95-ms">-- ms</span>
+          </div>
+        </div>
+
+        <div class="perf-sparkline-wrap">
+          <canvas id="perf-sparkline"></canvas>
+        </div>
+
+        <div class="perf-meta-line">
+          <span id="perf-res-main">Main: --</span>
+          <span id="perf-res-cloud">Cloud: --</span>
+        </div>
+        <div class="perf-meta-line">
+          <span id="perf-res-seabed">Seabed: --</span>
+          <span id="perf-draw-stats">Calls: -- · Tris: --</span>
+        </div>
+
+        <table class="perf-table">
+          <thead>
+            <tr>
+              <th>Pass / Stage</th>
+              <th>CPU</th>
+              <th>GPU</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>sim.step</td><td id="pt-cpu-sim">--</td><td style="color:var(--text-muted)">—</td></tr>
+            <tr><td>Foam Buffer</td><td id="pt-cpu-foam">--</td><td id="pt-gpu-foam">--</td></tr>
+            <tr><td>Pass 1A Seabed</td><td id="pt-cpu-seabed">--</td><td id="pt-gpu-seabed">--</td></tr>
+            <tr><td>Pass 1B Scene+Ocean</td><td id="pt-cpu-scene">--</td><td id="pt-gpu-scene">--</td></tr>
+            <tr><td>Pass 2 Clouds/Atmo</td><td id="pt-cpu-atmo">--</td><td id="pt-gpu-atmo">--</td></tr>
+            <tr><td>Composite Upsample</td><td id="pt-cpu-comp">--</td><td id="pt-gpu-comp">--</td></tr>
+            <tr><td>HUD &amp; Minimap</td><td id="pt-cpu-hud">--</td><td style="color:var(--text-muted)">—</td></tr>
+            <tr class="perf-total-row"><td>Total</td><td id="pt-cpu-total">--</td><td id="pt-gpu-total">--</td></tr>
+          </tbody>
+        </table>
+        <div class="perf-gpu-note" id="perf-gpu-note"></div>
+
+        <div class="section-header" style="margin-top:2px;">
+          <span>Pass Isolation Toggles</span>
+          <span class="control-val" id="perf-iso-hint">Click to isolate cost</span>
+        </div>
+        <div class="perf-iso-grid">
+          <button class="perf-iso-btn on" data-iso="enableClouds"><span>Clouds</span><span class="iso-dot"></span></button>
+          <button class="perf-iso-btn on" data-iso="enableNearVolumetrics"><span>Fog / Rain</span><span class="iso-dot"></span></button>
+          <button class="perf-iso-btn on" data-iso="enableSeabedPass"><span>Seabed 1A</span><span class="iso-dot"></span></button>
+          <button class="perf-iso-btn on" data-iso="enableFoamPass"><span>Foam Pass</span><span class="iso-dot"></span></button>
+          <button class="perf-iso-btn on" data-iso="enableOceanCaustics"><span>Caustics</span><span class="iso-dot"></span></button>
+          <button class="perf-iso-btn on" data-iso="cloudDetail"><span>Cloud Detail</span><span class="iso-dot"></span></button>
+          <button class="perf-iso-btn on" data-iso="fastCloudShadow"><span>Fast Shadow</span><span class="iso-dot"></span></button>
+          <button class="perf-iso-btn on" data-iso="enableMinimap"><span>Minimap 2D</span><span class="iso-dot"></span></button>
+        </div>
+
+        <div class="perf-sweep-out" id="perf-sweep-out"></div>
       </div>
 
       <!-- Live Multi-Point Water & Wind Probes Card -->
@@ -151,6 +251,51 @@ export class NauticalHud {
             <button class="icon-btn" id="controls-collapse-label">Hide</button>
           </div>
           <div class="controls-body" id="controls-body">
+
+            <!-- Graphics & Performance Quality Presets -->
+            <div class="section">
+              <div class="section-header">
+                <span>Graphics &amp; Quality</span>
+                <span class="control-val" id="val-quality-preset">Medium</span>
+              </div>
+              <div class="btn-group">
+                <button class="chip-btn quality-preset-btn" data-preset="low" title="Fastest for MacBooks/iGPUs: 0.8x res, 0.35x clouds, 16 steps, no seabed pass">Low</button>
+                <button class="chip-btn quality-preset-btn active" data-preset="medium" title="Balanced: 1.0x res, 0.5x clouds, 24 steps, half-res seabed refraction">Medium</button>
+                <button class="chip-btn quality-preset-btn" data-preset="high" title="Crisp: 1.35x res, 0.7x clouds, 36 steps, 4 sun taps">High</button>
+                <button class="chip-btn quality-preset-btn" data-preset="ultra" title="Original full Retina DPR, 1.0x clouds, 48 steps, 5 sun taps">Ultra</button>
+              </div>
+              <div class="control-row">
+                <div class="control-label-line">
+                  <span>Render Scale</span>
+                  <span class="control-val" id="val-render-scale">1.00×</span>
+                </div>
+                <input type="range" id="inp-render-scale" min="0.5" max="2.0" step="0.05" value="1.0" />
+              </div>
+              <div class="control-row">
+                <div class="control-label-line">
+                  <span>Cloud Resolution</span>
+                  <span class="control-val" id="val-cloud-res">50%</span>
+                </div>
+                <input type="range" id="inp-cloud-res" min="0.25" max="1.0" step="0.05" value="0.5" />
+              </div>
+              <div class="control-row">
+                <div class="control-label-line">
+                  <span>Cloud Ray Steps</span>
+                  <span class="control-val" id="val-cloud-steps">24</span>
+                </div>
+                <input type="range" id="inp-cloud-steps" min="8" max="48" step="2" value="24" />
+              </div>
+              <div class="control-row">
+                <div class="control-label-line">
+                  <span>Cloud Sun Taps</span>
+                  <span class="control-val" id="val-sun-steps">3</span>
+                </div>
+                <input type="range" id="inp-sun-steps" min="1" max="5" step="1" value="3" />
+              </div>
+              <div class="btn-group">
+                <button class="chip-btn" id="btn-toggle-perf-panel" title="Show live FPS sparkline, CPU/GPU pass timings & pass-isolation toggles (F3)">Perf Profiler (F3)</button>
+              </div>
+            </div>
 
             <!-- Flight & Atmospheric Altitude Views -->
             <div class="section">
@@ -520,6 +665,12 @@ export class NauticalHud {
       'probe-card', 'probe-list', 'tool-hint',
       'controls-wrapper', 'controls-body', 'controls-collapse-label', 'chart-panel', 'buoy-card',
       'sw-localized-wx', 'sw-dynamic-wx', 'sw-audio', 'sw-hull', 'sw-buoy', 'sw-wind-streams', 'sw-current-grid', 'btn-sails-toggle',
+      'btn-perf-pill', 'tele-fps-val', 'tele-quality-tag', 'perf-overlay', 'btn-perf-sweep', 'btn-perf-copy',
+      'perf-fps', 'perf-1pct', 'perf-frame-ms', 'perf-p95-ms', 'perf-res-main', 'perf-res-cloud', 'perf-res-seabed', 'perf-draw-stats',
+      'pt-cpu-sim', 'pt-cpu-foam', 'pt-gpu-foam', 'pt-cpu-seabed', 'pt-gpu-seabed', 'pt-cpu-scene', 'pt-gpu-scene',
+      'pt-cpu-atmo', 'pt-gpu-atmo', 'pt-cpu-comp', 'pt-gpu-comp', 'pt-cpu-hud', 'pt-cpu-total', 'pt-gpu-total',
+      'perf-gpu-note', 'perf-sweep-out',
+      'val-quality-preset', 'val-render-scale', 'val-cloud-res', 'val-cloud-steps', 'val-sun-steps', 'btn-toggle-perf-panel',
     ];
     for (const id of ids) {
       const el = this.root.querySelector(`#${id}`) as HTMLElement | null;
@@ -536,7 +687,13 @@ export class NauticalHud {
     this.inputs.vang = this.root.querySelector('#inp-vang') as HTMLInputElement;
     this.inputs.outhaul = this.root.querySelector('#inp-outhaul') as HTMLInputElement;
     this.inputs.engine = this.root.querySelector('#inp-engine') as HTMLInputElement;
+    this.inputs.renderScale = this.root.querySelector('#inp-render-scale') as HTMLInputElement;
+    this.inputs.cloudRes = this.root.querySelector('#inp-cloud-res') as HTMLInputElement;
+    this.inputs.cloudSteps = this.root.querySelector('#inp-cloud-steps') as HTMLInputElement;
+    this.inputs.sunSteps = this.root.querySelector('#inp-sun-steps') as HTMLInputElement;
     this.compassArrowEl = this.root.querySelector('#compass-arrow') as HTMLElement;
+    this.perfSparkCanvas = this.root.querySelector('#perf-sparkline') as HTMLCanvasElement | null;
+    this.perfSparkCtx = this.perfSparkCanvas ? this.perfSparkCanvas.getContext('2d') : null;
   }
 
   private bindInteractions(): void {
@@ -933,6 +1090,280 @@ export class NauticalHud {
     this.root.querySelector('#btn-mdebug-snap')?.addEventListener('click', () => {
       this.sceneMgr.requestSnapshotPng();
     });
+
+    // Graphics Quality Presets & Fine-Grained Sliders
+    this.root.querySelectorAll('.quality-preset-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const preset = (btn as HTMLElement).dataset.preset as Exclude<QualityPresetId, 'custom'>;
+        if (preset) {
+          this.sceneMgr.applyQualityPreset(preset);
+          this.sceneMgr.perf.resetHistory();
+        }
+      });
+    });
+
+    this.inputs.renderScale?.addEventListener('input', () => {
+      const v = parseFloat(this.inputs.renderScale.value);
+      this.sceneMgr.updateQuality({ renderScale: v });
+    });
+    this.inputs.cloudRes?.addEventListener('input', () => {
+      const v = parseFloat(this.inputs.cloudRes.value);
+      this.sceneMgr.updateQuality({ cloudResScale: v });
+    });
+    this.inputs.cloudSteps?.addEventListener('input', () => {
+      const v = parseInt(this.inputs.cloudSteps.value, 10);
+      this.sceneMgr.updateQuality({ cloudSteps: v });
+    });
+    this.inputs.sunSteps?.addEventListener('input', () => {
+      const v = parseInt(this.inputs.sunSteps.value, 10);
+      this.sceneMgr.updateQuality({ sunSteps: v });
+    });
+
+    // Perf Profiler Overlay (F3) & Pass Isolation Toggles
+    const togglePerf = () => {
+      this.sceneMgr.perf.visible = !this.sceneMgr.perf.visible;
+      this.updatePerfUi(true);
+    };
+    this.root.querySelector('#btn-perf-pill')?.addEventListener('click', togglePerf);
+    this.root.querySelector('#btn-toggle-perf-panel')?.addEventListener('click', togglePerf);
+    this.root.querySelector('#btn-perf-close')?.addEventListener('click', () => {
+      this.sceneMgr.perf.visible = false;
+      this.updatePerfUi(true);
+    });
+
+    this.root.querySelectorAll('.perf-iso-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = (btn as HTMLElement).dataset.iso as keyof QualitySettings | undefined;
+        if (!key) return;
+        const cur = Boolean(this.sceneMgr.quality[key]);
+        this.sceneMgr.updateQuality({ [key]: !cur } as Partial<QualitySettings>);
+        this.sceneMgr.perf.resetHistory();
+      });
+    });
+
+    this.root.querySelector('#btn-perf-copy')?.addEventListener('click', async () => {
+      const payload = {
+        timestamp: new Date().toISOString(),
+        quality: this.sceneMgr.quality,
+        perf: {
+          ...this.sceneMgr.perf.getSnapshot(),
+          historyFrameMs: undefined,
+        },
+      };
+      try {
+        await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+        const btn = this.els['btn-perf-copy'];
+        if (btn) {
+          btn.textContent = 'Copied!';
+          setTimeout(() => { btn.textContent = 'JSON'; }, 1200);
+        }
+      } catch {
+        console.log('Baltic Perf Snapshot:', payload);
+      }
+    });
+
+    this.root.querySelector('#btn-perf-sweep')?.addEventListener('click', () => {
+      void this.runInlinePerfSweep();
+    });
+  }
+
+  private async runInlinePerfSweep(): Promise<void> {
+    if (this.perfSweepRunning) return;
+    this.perfSweepRunning = true;
+    const btn = this.els['btn-perf-sweep'];
+    const out = this.els['perf-sweep-out'];
+    if (btn) btn.textContent = 'Running…';
+    if (out) {
+      out.classList.add('visible');
+      out.textContent = 'Benchmarking Low -> Medium -> High -> Ultra (2s each)…';
+    }
+
+    const saved = { ...this.sceneMgr.quality };
+    const presets: Array<Exclude<QualityPresetId, 'custom'>> = ['low', 'medium', 'high', 'ultra'];
+    const rows: string[] = [];
+    for (const p of presets) {
+      this.sceneMgr.applyQualityPreset(p);
+      this.sceneMgr.perf.resetHistory();
+      if (out) out.textContent = `Testing ${p.toUpperCase()} preset…`;
+      await new Promise((r) => setTimeout(r, 2000));
+      const s = this.sceneMgr.perf.getSnapshot();
+      rows.push(
+        `<tr><td>${p.toUpperCase()}</td><td>${s.fps.toFixed(1)}</td><td>${s.p95FrameMs.toFixed(1)}ms</td><td>${s.mainBufWidth}×${s.mainBufHeight}</td></tr>`
+      );
+    }
+
+    this.sceneMgr.updateQuality(saved);
+    if (out) {
+      out.innerHTML =
+        `<table class="perf-table"><thead><tr><th>Preset</th><th>FPS</th><th>p95</th><th>Main Buf</th></tr></thead><tbody>${rows.join('')}</tbody></table>`;
+    }
+    if (btn) btn.textContent = 'Sweep';
+    this.perfSweepRunning = false;
+  }
+
+  private syncQualityUi(q: QualitySettings): void {
+    const labelMap: Record<QualityPresetId, string> = {
+      low: 'Low',
+      medium: 'Medium',
+      high: 'High',
+      ultra: 'Ultra',
+      custom: 'Custom',
+    };
+    const tagMap: Record<QualityPresetId, string> = {
+      low: 'LOW',
+      medium: 'MED',
+      high: 'HIGH',
+      ultra: 'ULTRA',
+      custom: 'CUST',
+    };
+    if (this.els['val-quality-preset']) this.els['val-quality-preset'].textContent = labelMap[q.preset];
+    if (this.els['tele-quality-tag']) this.els['tele-quality-tag'].textContent = tagMap[q.preset];
+
+    this.root.querySelectorAll('.quality-preset-btn').forEach((b) => {
+      b.classList.toggle('active', (b as HTMLElement).dataset.preset === q.preset);
+    });
+
+    if (this.inputs.renderScale) this.inputs.renderScale.value = q.renderScale.toFixed(2);
+    if (this.els['val-render-scale']) this.els['val-render-scale'].textContent = `${q.renderScale.toFixed(2)}×`;
+
+    if (this.inputs.cloudRes) this.inputs.cloudRes.value = q.cloudResScale.toFixed(2);
+    if (this.els['val-cloud-res']) this.els['val-cloud-res'].textContent = `${Math.round(q.cloudResScale * 100)}%`;
+
+    if (this.inputs.cloudSteps) this.inputs.cloudSteps.value = String(q.cloudSteps);
+    if (this.els['val-cloud-steps']) this.els['val-cloud-steps'].textContent = String(q.cloudSteps);
+
+    if (this.inputs.sunSteps) this.inputs.sunSteps.value = String(q.sunSteps);
+    if (this.els['val-sun-steps']) this.els['val-sun-steps'].textContent = String(q.sunSteps);
+
+    this.root.querySelectorAll('.perf-iso-btn').forEach((b) => {
+      const key = (b as HTMLElement).dataset.iso as keyof QualitySettings | undefined;
+      if (key) b.classList.toggle('on', Boolean(q[key]));
+    });
+  }
+
+  private drawPerfSparkline(history: Float32Array, head: number, count: number): void {
+    const canvas = this.perfSparkCanvas;
+    const ctx = this.perfSparkCtx;
+    if (!canvas || !ctx) return;
+
+    const w = Math.max(120, Math.floor(canvas.clientWidth || 300));
+    const h = Math.max(40, Math.floor(canvas.clientHeight || 50));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+
+    ctx.clearRect(0, 0, w, h);
+
+    // Scale Y up to 66.7ms (15 FPS) or higher if frames exceed it
+    let maxMs = 66.7;
+    for (let i = 0; i < count; i++) {
+      if (history[i] > maxMs) maxMs = Math.min(250, history[i]);
+    }
+
+    const yForMs = (ms: number) => h - Math.min(1, ms / maxMs) * (h - 4) - 2;
+
+    // 60 FPS (16.7ms) and 30 FPS (33.3ms) reference lines
+    ctx.setLineDash([3, 3]);
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(52, 211, 153, 0.35)';
+    const y60 = yForMs(16.67);
+    ctx.beginPath();
+    ctx.moveTo(0, y60);
+    ctx.lineTo(w, y60);
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(245, 158, 11, 0.35)';
+    const y30 = yForMs(33.33);
+    ctx.beginPath();
+    ctx.moveTo(0, y30);
+    ctx.lineTo(w, y30);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    if (count < 2) return;
+    const len = history.length;
+    const startIdx = (head - count + len) % len;
+    const barW = w / len;
+
+    for (let i = 0; i < count; i++) {
+      const ms = history[(startIdx + i) % len];
+      const barH = Math.max(2, Math.min(h - 2, (ms / maxMs) * (h - 4)));
+      ctx.fillStyle = ms <= 18 ? '#34d399' : ms <= 35 ? '#f59e0b' : '#f87171';
+      ctx.fillRect((len - count + i) * barW, h - barH, Math.max(1, barW - 0.5), barH);
+    }
+  }
+
+  private updatePerfUi(force = false): void {
+    const visible = this.sceneMgr.perf.visible;
+    this.els['perf-overlay']?.classList.toggle('visible', visible);
+    this.els['btn-perf-pill']?.classList.toggle('active', visible);
+    this.els['btn-toggle-perf-panel']?.classList.toggle('active', visible);
+
+    if (!force && this.perfAccumSec < 0.14) return;
+    this.perfAccumSec = 0;
+
+    const s = this.sceneMgr.perf.getSnapshot();
+    const fpsClass = s.fps >= 48 ? 'perf-fps-good' : s.fps >= 24 ? 'perf-fps-warn' : 'perf-fps-bad';
+
+    const pillFps = this.els['tele-fps-val'];
+    if (pillFps) {
+      pillFps.textContent = `${Math.round(s.fps)} FPS`;
+      pillFps.className = fpsClass;
+    }
+
+    if (!visible) return;
+
+    const fpsEl = this.els['perf-fps'];
+    if (fpsEl) {
+      fpsEl.textContent = s.fps.toFixed(1);
+      fpsEl.className = `perf-stat-val ${fpsClass}`;
+    }
+    if (this.els['perf-1pct']) this.els['perf-1pct'].textContent = s.onePercentLowFps.toFixed(0);
+    if (this.els['perf-frame-ms']) this.els['perf-frame-ms'].textContent = `${s.frameMs.toFixed(1)} ms`;
+    if (this.els['perf-p95-ms']) this.els['perf-p95-ms'].textContent = `${s.p95FrameMs.toFixed(1)} ms`;
+
+    if (this.els['perf-res-main']) {
+      this.els['perf-res-main'].textContent = `Main: ${s.mainBufWidth}×${s.mainBufHeight} (DPR ${s.dpr.toFixed(1)})`;
+    }
+    if (this.els['perf-res-cloud']) {
+      this.els['perf-res-cloud'].textContent = `Cloud: ${s.cloudBufWidth}×${s.cloudBufHeight}`;
+    }
+    if (this.els['perf-res-seabed']) {
+      this.els['perf-res-seabed'].textContent = this.sceneMgr.quality.enableSeabedPass
+        ? `Seabed: ${s.seabedBufWidth}×${s.seabedBufHeight}`
+        : `Seabed: OFF`;
+    }
+    if (this.els['perf-draw-stats']) {
+      const trisK = (s.triangles / 1000).toFixed(0);
+      this.els['perf-draw-stats'].textContent = `Calls: ${s.drawCalls} · Tris: ${trisK}k`;
+    }
+
+    const fmt = (v: number) => `${v.toFixed(2)}ms`;
+    const fmtG = (v: number) => (s.gpuSupported ? `${v.toFixed(2)}ms` : 'n/a');
+
+    if (this.els['pt-cpu-sim']) this.els['pt-cpu-sim'].textContent = fmt(s.cpuMs.sim);
+    if (this.els['pt-cpu-foam']) this.els['pt-cpu-foam'].textContent = fmt(s.cpuMs.foam);
+    if (this.els['pt-gpu-foam']) this.els['pt-gpu-foam'].textContent = fmtG(s.gpuMs.foam);
+    if (this.els['pt-cpu-seabed']) this.els['pt-cpu-seabed'].textContent = fmt(s.cpuMs.seabed);
+    if (this.els['pt-gpu-seabed']) this.els['pt-gpu-seabed'].textContent = fmtG(s.gpuMs.seabed);
+    if (this.els['pt-cpu-scene']) this.els['pt-cpu-scene'].textContent = fmt(s.cpuMs.scene);
+    if (this.els['pt-gpu-scene']) this.els['pt-gpu-scene'].textContent = fmtG(s.gpuMs.scene);
+    if (this.els['pt-cpu-atmo']) this.els['pt-cpu-atmo'].textContent = fmt(s.cpuMs.atmo);
+    if (this.els['pt-gpu-atmo']) this.els['pt-gpu-atmo'].textContent = fmtG(s.gpuMs.atmo);
+    if (this.els['pt-cpu-comp']) this.els['pt-cpu-comp'].textContent = fmt(s.cpuMs.composite);
+    if (this.els['pt-gpu-comp']) this.els['pt-gpu-comp'].textContent = fmtG(s.gpuMs.composite);
+    if (this.els['pt-cpu-hud']) this.els['pt-cpu-hud'].textContent = fmt(s.cpuMs.hud);
+    if (this.els['pt-cpu-total']) this.els['pt-cpu-total'].textContent = fmt(s.cpuMs.frameCpu);
+    if (this.els['pt-gpu-total']) this.els['pt-gpu-total'].textContent = fmtG(s.gpuTotalMs);
+
+    if (this.els['perf-gpu-note']) {
+      this.els['perf-gpu-note'].textContent = s.gpuSupported
+        ? 'WebGL2 GPU timer queries active (EXT_disjoint_timer_query_webgl2).'
+        : 'Browser hides WebGL2 GPU timer queries on this GPU — use Pass Isolation toggles below to pinpoint GPU cost.';
+    }
+
+    this.drawPerfSparkline(s.historyFrameMs, s.historyHead, s.historyCount);
   }
 
   private syncCameraChips(): void {
@@ -951,6 +1382,17 @@ export class NauticalHud {
   }
 
   public update(dt: number): void {
+    this.perfAccumSec += dt;
+    this.updatePerfUi(false);
+
+    const hudMaxHz = this.sceneMgr.quality.hudMaxHz;
+    if (hudMaxHz > 0) {
+      this.hudAccumSec += dt;
+      if (this.hudAccumSec < 1 / hudMaxHz) return;
+      dt = this.hudAccumSec;
+      this.hudAccumSec = 0;
+    }
+
     const ll = this.sim.getFocusLatLon();
     const atmo = this.sim.getAtmosphere();
     const wind = this.sim.sampleWindAtDir(this.sim.focusDir, 10.0);
@@ -968,12 +1410,14 @@ export class NauticalHud {
           'A/D steer · W/S main sheet · [/] jib sheet · 1-4 reef · J jib · T auto-trim · V helm/chase · Drag to look';
       } else {
         this.els['tool-hint'].textContent =
-          'Drag to look · Scroll or R/F to climb into Clouds & Stratosphere · WASD fly · Q/E steer boat · Space splash';
+          'Drag to look · Scroll or R/F to climb into Clouds & Stratosphere · WASD fly · Q/E steer boat · F3 perf · Space splash';
       }
     }
 
-    this.chart.render(dt, this.sceneMgr.getCameraHeadingDeg());
-    this.spectrum.render(sea);
+    if (this.sceneMgr.quality.enableMinimap) {
+      this.chart.render(dt, this.sceneMgr.getCameraHeadingDeg());
+      this.spectrum.render(sea);
+    }
 
     const latStr = `${Math.abs(ll.lat).toFixed(1)}°${ll.lat >= 0 ? 'N' : 'S'}`;
     const lonStr = `${Math.abs(ll.lon).toFixed(1)}°${ll.lon >= 0 ? 'E' : 'W'}`;

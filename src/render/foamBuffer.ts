@@ -15,7 +15,13 @@ const KNOTS_TO_MS = 0.514444;
 export interface FoamAdvectionBuffer {
   readonly worldSpanM: number;
   getTexture(): THREE.Texture;
-  update(renderer: THREE.WebGLRenderer, sim: SeaSimulation, dt: number): void;
+  update(
+    renderer: THREE.WebGLRenderer,
+    sim: SeaSimulation,
+    dt: number,
+    rippleTex?: THREE.Texture | null,
+    rippleSpanM?: number
+  ): void;
   dispose(): void;
 }
 
@@ -40,6 +46,9 @@ const FOAM_FRAGMENT_SHADER = /* glsl */ `
   varying vec2 vUv;
 
   uniform sampler2D uPrevFoam;
+  uniform sampler2D uRippleTex;
+  uniform float uRippleSpanM;
+  uniform float uHasRippleTex;
   uniform float uClear;
   uniform float uDt;
   uniform float uTime;
@@ -146,15 +155,17 @@ const FOAM_FRAGMENT_SHADER = /* glsl */ `
 
         vec3 advected = (c0 * wCenter + (c1 + c2) * wDown + (c3 + c4) * wPerpK) * edgeFade;
 
-        // Exponential persistence decay: R half-life ~6.6s (lingers ~15s), G half-life ~15.2s (lingers ~25-30s)
-        float decayR = exp(-uDt / 9.5);
-        float decayG = exp(-uDt / 22.0);
-        float decayB = exp(-uDt / 15.0);
+        // Balanced persistence decay: fresh whitecaps collapse in ~4.5s, lingering wakes/trails fade cleanly in ~11-16s
+        // (keeps sailboat Kelvin wakes lush while preventing storm waves from saturating the entire sea!)
+        float wakeLifeBoost = 1.0 + 0.85 * clamp(advected.b, 0.0, 1.0);
+        float decayR = exp(-uDt / (4.2 * wakeLifeBoost));
+        float decayG = exp(-uDt / (9.5 * wakeLifeBoost));
+        float decayB = exp(-uDt / 14.0);
 
         float collapsedR = advected.r * (1.0 - decayR);
         foamR = advected.r * decayR;
-        // Collapsing aerated whitecaps feed lingering subsurface micro-bubble carpet (G)
-        foamG = min(1.0, advected.g * decayG + collapsedR * 0.42);
+        // Collapsing aerated whitecaps gently feed lingering subsurface bubble veils (G)
+        foamG = min(1.0, advected.g * decayG + collapsedR * 0.28);
         foamB = advected.b * decayB;
       }
     }
@@ -293,35 +304,30 @@ const FOAM_FRAGMENT_SHADER = /* glsl */ `
     }
 
     // =========================================================================
-    // 5. Expanding Click Splash Rings (up to 4 active impulses)
+    // 5. 2D Wave-Equation Splash Impacts, Colliding Crests & Shoreline Bounce Spray
     // =========================================================================
-    for (int i = 0; i < MAX_SPLASHES; i++) {
-      vec4 sp = uSplashes[i];
-      if (sp.w <= 0.005) continue;
-      vec2 relS = mPos - sp.xy;
-      float r = length(relS);
-      float ringRadius = sp.z;
-      float ringW = 1.45 + ringRadius * 0.095;
-      float dRing = (r - ringRadius) / ringW;
-      float ringEnv = exp(-(dRing * dRing));
-      float coreEnv = exp(-(r * r) / 6.2) * (1.0 - smoothstep(0.0, 6.5, ringRadius));
-
-      float splashSig = clamp((ringEnv * 0.92 + coreEnv * 0.95) * sp.w, 0.0, 1.0);
-      if (splashSig > 0.01) {
-        float spFresh = clamp(splashSig * (0.58 + 0.62 * frothyTex), 0.0, 1.0);
-        float spPersist = clamp(splashSig * (0.65 + 0.48 * patchNoise) * 0.88, 0.0, 1.0);
-        foamR = approachStamp(foamR, spFresh, 13.0, uDt);
-        foamG = approachStamp(foamG, spPersist, 9.0, uDt);
-        foamB = approachStamp(foamB, splashSig * 0.62, 10.0, uDt);
+    if (uHasRippleTex > 0.5 && uRippleSpanM > 1.0) {
+      vec2 ripUV = mPos / uRippleSpanM + 0.5;
+      if (ripUV.x > 0.04 && ripUV.x < 0.96 && ripUV.y > 0.04 && ripUV.y < 0.96) {
+        vec4 rip = texture2D(uRippleTex, ripUV);
+        float ripEdge = smoothstep(0.04, 0.11, ripUV.x) * smoothstep(0.96, 0.89, ripUV.x)
+                      * smoothstep(0.04, 0.11, ripUV.y) * smoothstep(0.96, 0.89, ripUV.y);
+        float burst = rip.b * ripEdge;
+        if (burst > 0.06) {
+          float spFresh = clamp(burst * (0.55 + 0.65 * frothyTex), 0.0, 0.96);
+          float spPersist = clamp(burst * (0.52 + 0.52 * patchNoise) * 0.72, 0.0, 0.78);
+          foamR = approachStamp(foamR, spFresh, 12.0, uDt);
+          foamG = approachStamp(foamG, spPersist, 6.5, uDt);
+          foamB = approachStamp(foamB, burst * 0.48, 8.0, uDt);
+        }
       }
     }
 
     // =========================================================================
-    // 6. Breaking Wave-Crest Whitecap Injection (Beaufort 4+ > 4.8 m/s)
+    // 6. Selective Localized Breaking-Peak Whitecap Injection (Beaufort 5+ > 7.5 m/s)
     // =========================================================================
-    if (uWindSpeedMs > 4.8 && uFocusWaveHs > 0.16) {
-      float stormEnable = smoothstep(4.8, 13.5, uWindSpeedMs);
-      float galeBoost = 1.0 + 0.55 * smoothstep(12.0, 22.0, uWindSpeedMs);
+    if (uWindSpeedMs > 7.5 && uFocusWaveHs > 0.35) {
+      float stormEnable = smoothstep(7.5, 19.0, uWindSpeedMs);
       float comp = 0.0;
       float waveH = 0.0;
 
@@ -341,30 +347,34 @@ const FOAM_FRAGMENT_SHADER = /* glsl */ `
         comp += k * Q * amp * c + 1.35 * k * stokes2 * c2;
       }
 
-      float jacobian = clamp(1.0 - comp * uWaveCompBoost, 0.06, 2.0);
-      float crestFold = 1.0 - smoothstep(0.18, 0.86, jacobian);
-      float crestElev = smoothstep(0.10 * uFocusWaveHs, 0.44 * uFocusWaveHs, waveH);
-      float breakDrive = max(crestFold, crestElev * (1.0 - smoothstep(0.44, 0.92, jacobian)) * 0.92);
+      // Only inject on truly steep localized breaking peaks (never wall-to-wall stripes!)
+      float compScale = min(uWaveCompBoost, 1.32);
+      float jacobian = clamp(1.0 - comp * compScale, 0.08, 2.0);
+      float crestFold = smoothstep(0.68, 0.16, jacobian);
 
-      if (breakDrive > 0.18 && crestElev > 0.05) {
-        float breakIntensity = smoothstep(0.18, 0.72, breakDrive) * crestElev * stormEnable * galeBoost;
+      if (crestFold > 0.25) {
+        // Require high wave crest elevation so flanks and troughs never stamp whitecaps
+        float crestElev = smoothstep(0.32 * uFocusWaveHs, 0.78 * uFocusWaveHs, waveH);
+        float breakIntensity = smoothstep(0.25, 0.85, crestFold) * crestElev * stormEnable;
 
-        // Heavily domain-warped organic wave-group breakup for jagged irregular whitecaps (zero uniform bands!)
-        vec2 warpShift = vec2(
-          fbm2(worldPosM * 0.028 + vec2(3.7, -9.2) - wDir * (uTime * 0.035)) - 0.5,
-          fbm2(worldPosM * 0.028 + vec2(-11.4, 6.1) - wDir * (uTime * 0.028)) - 0.5
-        ) * 16.0;
-        vec2 warpedW = worldPosM + warpShift;
-        vec2 langCoord = vec2(dot(warpedW, wDir) * 0.032, dot(warpedW, wPerp) * 0.068);
-        float langPatch = smoothstep(0.28, 0.78, fbm2(langCoord - vec2(uTime * 0.042, 0.0)));
-        float whitecapMask = breakIntensity * (0.34 + 0.88 * langPatch) * (0.42 + 0.78 * frothyTex);
+        // Multi-scale isotropic + warped breakup so whitecaps form sporadic irregular bursts along crests
+        vec2 warpP = vec2(
+          noise2(worldPosM * 0.031 + vec2(4.2, -3.1)) - 0.5,
+          noise2(worldPosM * 0.031 + vec2(-6.7, 8.4)) - 0.5
+        ) * 14.0;
+        vec2 pBreak = worldPosM + warpP;
+        float macroBurst = smoothstep(0.44, 0.78, fbm2(pBreak * 0.038 - wDir * (uTime * 0.06)));
+        float detailBurst = smoothstep(0.34, 0.76, fbm2(pBreak * 0.13 + vec2(11.3, -7.2) - wDir * (uTime * 0.14)));
+        float whitecapMask = breakIntensity * macroBurst * (0.35 + 0.65 * detailBurst) * (0.45 + 0.55 * frothyTex);
 
-        float wcFresh = clamp(whitecapMask * 1.05, 0.0, 1.0);
-        float wcPersist = clamp(whitecapMask * 0.88, 0.0, 1.0);
+        if (whitecapMask > 0.04) {
+          float wcFresh = clamp(whitecapMask * 0.78, 0.0, 0.82);
+          float wcPersist = clamp(whitecapMask * 0.42, 0.0, 0.52);
 
-        foamR = approachStamp(foamR, wcFresh, 10.5, uDt);
-        foamG = approachStamp(foamG, wcPersist, 6.4, uDt);
-        foamB = approachStamp(foamB, clamp(whitecapMask * 0.58, 0.0, 1.0), 7.2, uDt);
+          foamR = approachStamp(foamR, wcFresh, 5.2, uDt);
+          foamG = approachStamp(foamG, wcPersist, 2.8, uDt);
+          foamB = approachStamp(foamB, clamp(whitecapMask * 0.14, 0.0, 0.22), 3.0, uDt);
+        }
       }
     }
 
@@ -418,6 +428,9 @@ export function createFoamAdvectionBuffer(): FoamAdvectionBuffer {
     depthWrite: false,
     uniforms: {
       uPrevFoam: { value: frontRT.texture },
+      uRippleTex: { value: null },
+      uRippleSpanM: { value: 160.0 },
+      uHasRippleTex: { value: 0.0 },
       uClear: { value: 1.0 },
       uDt: { value: 0.016 },
       uTime: { value: 0.0 },
@@ -483,7 +496,13 @@ export function createFoamAdvectionBuffer(): FoamAdvectionBuffer {
       return frontRT.texture;
     },
 
-    update(renderer: THREE.WebGLRenderer, sim: SeaSimulation, dt: number): void {
+    update(
+      renderer: THREE.WebGLRenderer,
+      sim: SeaSimulation,
+      dt: number,
+      rippleTex: THREE.Texture | null = null,
+      rippleSpanM = 160.0
+    ): void {
       const safeDt = clamp(dt, 0.0, 0.08);
       const focus = sim.focusDir;
       const f = getTangentFrame(focus);
@@ -537,6 +556,9 @@ export function createFoamAdvectionBuffer(): FoamAdvectionBuffer {
 
       const u = material.uniforms;
       u.uPrevFoam.value = frontRT.texture;
+      u.uRippleTex.value = rippleTex;
+      u.uRippleSpanM.value = rippleSpanM;
+      u.uHasRippleTex.value = rippleTex ? 1.0 : 0.0;
       u.uClear.value = shouldClear ? 1.0 : 0.0;
       u.uDt.value = shouldClear ? Math.max(safeDt, 0.016) : safeDt;
       u.uTime.value = sim.simTimeSec;
