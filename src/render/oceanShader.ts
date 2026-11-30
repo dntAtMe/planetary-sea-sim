@@ -208,8 +208,13 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
         if (refractBlend > 0.01 && length(nShore) > 0.5) {
           float alignShore = dot(tVec, nShore);
           amp *= 0.35 + 0.65 * smoothstep(-0.45, 0.35, alignShore);
-          tVec = normalize(mix(tVec, nShore, refractBlend));
+          vec3 refMix = mix(tVec, nShore, refractBlend);
+          float refLen = length(refMix);
+          if (refLen > 0.05) tVec = refMix / refLen;
         }
+
+        // Prevent steep Gerstner horizontal loops from self-intersecting in shallow shoaling water
+        Q *= mix(0.42, 1.0, smoothstep(0.6, 6.5, depth));
 
         float theta = k * PLANET_R * dot(d, du) + phase;
         float s = sin(theta);
@@ -226,35 +231,42 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
       }
     }
 
-    // Shoaling Surf Bore & Rhythmic Beach Swash Run-Up (pushes water smoothly up the sloping beach face!)
+    // Shoaling Surf Bore & Rhythmic Beach Swash Run-Up (smooth, constant-omega dispersion -> ZERO phase-folding spikes!)
+    // Real shoaling waves conserve angular frequency omega; spatially varying omega(depth)*uTime causes Nyquist aliasing.
     float swashCrest = 0.0;
-    if (refractBlend > 0.02 && geo.g > -125.0 && geo.g < 28.0 && length(nShore) > 0.5 && altFade * distFade > 0.01) {
-      float surfZone = smoothstep(-125.0, -14.0, geo.g) * (1.0 - smoothstep(10.0, 28.0, geo.g)) * altFade * distFade;
-      float surfAmp = clamp(0.14 + uSignificantHs * 0.28, 0.14, 1.15) * surfZone;
-      float kSurf = 0.22;
-      float omegaSurf = sqrt(9.81 * kSurf * tanh(kSurf * max(depth, 0.85)));
-      float surfPhase = kSurf * (-geo.g) + omegaSurf * uTime;
-      float swashEnv = 0.72 + 0.28 * sin(uTime * 0.31 + u.x * 18.0 + u.z * 18.0);
+    if (refractBlend > 0.02 && geo.g > -110.0 && geo.g < 18.0 && length(nShore) > 0.5 && altFade * distFade > 0.01) {
+      float surfZone = smoothstep(-110.0, -18.0, geo.g) * (1.0 - smoothstep(-2.0, 16.0, geo.g)) * altFade * distFade;
+      float shallowCap = 0.22 + 0.78 * smoothstep(0.0, 4.5, depth);
+      float surfAmp = clamp(0.09 + uSignificantHs * 0.14, 0.08, 0.54) * surfZone * shallowCap;
+      float kSurf = 0.115;
+      float omegaSurf = 1.08;
+      // Time-independent shoaling wavenumber compression (waves smoothly bunch closer near beach without ever folding!)
+      float distFromShore = max(0.0, -geo.g);
+      float shoalCoord = distFromShore + 2.4 * sqrt(distFromShore + 1.0);
+      float surfPhase = kSurf * shoalCoord + omegaSurf * uTime;
+      float swashEnv = 0.76 + 0.24 * sin(uTime * 0.29 + u.x * 14.0 + u.z * 14.0);
       float sS = sin(surfPhase);
       float cS = cos(surfPhase);
-      float boreH = (cS + 0.28 * cos(2.0 * surfPhase - 0.5)) * 0.85;
+      float boreH = (cS + 0.14 * cos(2.0 * surfPhase - 0.45)) * 0.88;
       dispH += surfAmp * boreH * swashEnv;
       slope -= nShore * (kSurf * surfAmp * sS * swashEnv);
-      compression += kSurf * surfAmp * 0.62 * cS * swashEnv;
+      compression += kSurf * surfAmp * 0.48 * cS * swashEnv;
       swashCrest = clamp((boreH * 0.55 + 0.45) * surfZone * swashEnv, 0.0, 1.0);
     }
 
-    // McCowan H/d > 0.78 Breaking Shore Plungers (curling plunging lip toward the beach!)
+    // Smooth McCowan H/d > 0.78 Breaking Shore Plungers (feathered depth envelope -> zero triangle folding!)
     float plungeBreaker = 0.0;
-    if (depth > 0.25 && depth < 14.0 && dispH > 0.08 && length(nShore) > 0.5) {
-      float hOverD = (2.0 * dispH) / max(depth, 0.45);
-      plungeBreaker = smoothstep(0.68, 0.96, hOverD) * altFade * distFade;
+    if (depth > 0.55 && depth < 15.0 && dispH > 0.10 && length(nShore) > 0.5) {
+      float depthEnv = smoothstep(0.55, 2.5, depth) * (1.0 - smoothstep(8.5, 14.5, depth));
+      float crestEnv = smoothstep(0.10, 0.38, dispH);
+      float hOverD = (2.0 * dispH) / max(depth, 0.85);
+      plungeBreaker = smoothstep(0.68, 1.05, hOverD) * depthEnv * crestEnv * altFade * distFade;
       if (plungeBreaker > 0.01) {
-        // Push wave crest forward into a curling plunging breaker lip!
-        float curlPush = plungeBreaker * min(dispH * 0.65, 1.2);
+        // Gentle non-folding forward crest lean + breaker foam/SSS signal
+        float curlPush = plungeBreaker * min(dispH * 0.26, 0.38);
         dispT += nShore * curlPush;
-        slope += nShore * (plungeBreaker * 0.52);
-        compression += plungeBreaker * 0.58;
+        slope += nShore * (plungeBreaker * 0.34);
+        compression += plungeBreaker * 0.42;
       }
     }
 
