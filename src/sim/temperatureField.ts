@@ -1,4 +1,6 @@
 import { BalticGeography } from './balticGeography';
+import type { ConvectiveCellSystem, ConvectiveEvalResult } from './convectiveCells';
+import { saturationPwatMm, type PlanetaryMoistureField } from './moistureField';
 import { LocalWeatherSample, PlanetaryPressureField } from './pressureField';
 import { Vec3 } from './types';
 import { angleDiffRad, clamp, fbm2D, smoothstep } from './noise';
@@ -22,9 +24,9 @@ const REAL_BALTIC_LAT_MIN = 53.3;
 const REAL_BALTIC_LAT_MAX = 66.2;
 
 export interface ThermalSample {
-  /** Sea Surface Temperature in °C (typical range ~1..26°C) */
+  /** Sea Surface Temperature in °C (typical range ~-1.8..30.8°C) */
   sstC: number;
-  /** 2m Air Temperature in °C (typical range ~-8..30°C) */
+  /** 2m Air Temperature in °C (typical range ~-18..38°C) */
   airTempC: number;
   /** Dew Point temperature in °C (<= airTempC) */
   dewPointC: number;
@@ -44,6 +46,112 @@ export interface ThermalSample {
   seaBreezeS: number;
   /** Human-readable thermal / fog / stability regime label */
   thermalLabel: string;
+}
+
+function wrapLonDiffDeg(lon: number, centerLon: number): number {
+  let d = lon - centerLon;
+  if (d > 180) d -= 360;
+  else if (d < -180) d += 360;
+  return d;
+}
+
+/**
+ * Smooth tilted Gaussian corridor along an ocean boundary current between
+ * (latMin, lonAtMinLat) and (latMax, lonAtMaxLat).
+ */
+function currentCorridor(
+  latDeg: number,
+  lonDeg: number,
+  latMin: number,
+  latMax: number,
+  lonAtMinLat: number,
+  lonAtMaxLat: number,
+  lonSigma: number,
+  latPad: number
+): number {
+  const latEnv =
+    smoothstep(latMin - latPad, latMin + latPad * 0.8, latDeg) *
+    (1.0 - smoothstep(latMax - latPad * 0.8, latMax + latPad, latDeg));
+  if (latEnv <= 1e-4) return 0;
+  const t = clamp((latDeg - latMin) / Math.max(1e-3, latMax - latMin), 0, 1);
+  const centerLon = lonAtMinLat + (lonAtMaxLat - lonAtMinLat) * t;
+  const normLon = wrapLonDiffDeg(lonDeg, centerLon) / lonSigma;
+  if (Math.abs(normLon) > 3.2) return 0;
+  return latEnv * Math.exp(-normLon * normLon);
+}
+
+/**
+ * Real Earth climatological warm & cold ocean-current SST anomalies (°C):
+ *  - Gulf Stream & North Atlantic Drift (26°N..62°N, -80°W..-5°W): up to +4.2°C
+ *  - Caribbean / Gulf of Mexico / Tropical Atlantic MDR (10°N..26°N, -95°W..-30°W): up to +2.6°C
+ *  - Kuroshio & Western Pacific Warm Pool (4°N..38°N, 118°E..162°E): up to +3.4°C
+ *  - Coral Sea / SW Indian Ocean Warm Currents (-24°S..-8°S, 45°E..168°E): up to +2.4°C
+ *  - Cold Eastern-Boundary Currents (California, Canary, Humboldt/Peru, Benguela): -2.2°C..-3.0°C
+ *  - Polar Outflows (Labrador, Oyashio): -2.5°C right beside Gulf Stream & Kuroshio
+ */
+export function computeOceanCurrentSstAnomalyC(latDeg: number, lonDeg: number): number {
+  let warmC = 0;
+
+  // 1. Gulf Stream & North Atlantic Drift diagonal corridor (keeps Western Europe/UK/Norway mild)
+  const gulfStream = currentCorridor(latDeg, lonDeg, 26.0, 42.0, -79.0, -61.0, 9.0, 4.5) * 4.2;
+  const northAtlanticDrift = currentCorridor(latDeg, lonDeg, 40.0, 62.5, -55.0, 5.0, 16.5, 5.5) * 3.8;
+
+  // 2. Caribbean / Gulf of Mexico / Tropical Atlantic Main Development Region (summer SST 28-30°C)
+  const caribLat = smoothstep(6.0, 12.0, latDeg) * (1.0 - smoothstep(24.5, 29.5, latDeg));
+  const caribLon = smoothstep(-98.0, -88.0, lonDeg) * (1.0 - smoothstep(-34.0, -24.0, lonDeg));
+  const caribMdr = caribLat * caribLon * (2.15 + 0.45 * smoothstep(-48.0, -74.0, lonDeg));
+  warmC += Math.max(gulfStream, northAtlanticDrift, caribMdr);
+
+  // 3. Kuroshio & Western Pacific Warm Pool (Typhoon alley 28.5-30.5°C in summer)
+  const wpacLat = smoothstep(0.0, 6.0, latDeg) * (1.0 - smoothstep(22.5, 29.0, latDeg));
+  const wpacLon = smoothstep(112.0, 122.0, lonDeg) * (1.0 - smoothstep(156.0, 168.0, lonDeg));
+  const wpacWarmPool = wpacLat * wpacLon * 3.4;
+  const kuroshio = currentCorridor(latDeg, lonDeg, 21.0, 38.5, 124.0, 152.0, 10.5, 4.5) * 3.2;
+  warmC += Math.max(wpacWarmPool, kuroshio);
+
+  // 4. Coral Sea / SW Indian Ocean Warm Currents (drives SH summer Tropical Cyclones)
+  const shLat = smoothstep(-28.0, -22.0, latDeg) * (1.0 - smoothstep(-10.0, -4.0, latDeg));
+  const shLon = smoothstep(39.0, 48.0, lonDeg) * (1.0 - smoothstep(162.0, 173.0, lonDeg));
+  const shBasinBoost = Math.max(
+    Math.exp(-Math.pow((lonDeg - 56.0) / 18.0, 2.0)),
+    Math.exp(-Math.pow((lonDeg - 154.0) / 16.0, 2.0))
+  );
+  warmC += shLat * shLon * (2.05 + 0.35 * shBasinBoost);
+
+  // 5. Cold Eastern-Boundary Currents (coastal advection fog & eastern-basin hurricane cap)
+  const california = currentCorridor(latDeg, lonDeg, 24.0, 44.0, -117.5, -125.5, 5.5, 4.0) * -2.8;
+  const canary = currentCorridor(latDeg, lonDeg, 16.0, 36.0, -21.0, -14.5, 5.2, 4.0) * -2.4;
+  const humboldt = currentCorridor(latDeg, lonDeg, -36.0, -6.0, -74.5, -81.5, 5.8, 4.5) * -3.0;
+  const benguela = currentCorridor(latDeg, lonDeg, -35.0, -14.0, 16.5, 11.0, 5.2, 4.0) * -2.8;
+
+  // 6. Labrador & Oyashio Polar Outflows (intense winter baroclinic cyclogenesis zones)
+  const labrador = currentCorridor(latDeg, lonDeg, 44.0, 62.0, -51.0, -56.5, 6.2, 4.0) * -2.5;
+  const oyashio = currentCorridor(latDeg, lonDeg, 40.0, 56.0, 148.5, 160.5, 7.5, 4.0) * -2.5;
+
+  const coldC = california + canary + humboldt + benguela + labrador + oyashio;
+  return clamp(warmC + coldC, -3.2, 4.4);
+}
+
+/**
+ * Computes 24h diurnal solar index in [-1, +1] with ~2.2h afternoon thermal lag
+ * (warmest ~14:30 local solar time, coldest ~05:00 predawn).
+ */
+function computeDiurnalIndex(u: Vec3, eastX: number, eastZ: number, sunDir: Vec3): number {
+  const cosZ = dot3(u, sunDir);
+  const sunEast = sunDir.x * eastX + sunDir.z * eastZ;
+  // Rotate solar phase ~33° toward afternoon (-sunEast = sun in west)
+  const laggedSun = cosZ * 0.8387 - sunEast * 0.5446;
+  return clamp(laggedSun * 1.18, -1, 1);
+}
+
+/**
+ * Polar winter sea-ice margin weight [0..1] above ~72° latitude in local winter.
+ */
+function computePolarSeaIceFactor(effLatDeg: number, nhSeason: number): number {
+  const absLat = Math.abs(effLatDeg);
+  if (absLat <= 69.0) return 0;
+  const hemiSign = effLatDeg >= 0 ? 1 : -1;
+  return smoothstep(70.0, 78.0, absLat) * smoothstep(0.15, -0.55, nhSeason * hemiSign);
 }
 
 /**
@@ -132,6 +240,20 @@ export class PlanetaryTemperatureField {
   private readonly texElev: Float32Array;
   private readonly texEffLatDeg: Float32Array;
   private readonly texBalticMask: Float32Array;
+  private readonly texCurrentSstAnom: Float32Array;
+
+  private moisture: PlanetaryMoistureField | null = null;
+  private convectiveCells: ConvectiveCellSystem | null = null;
+  private readonly tmpConvEval: ConvectiveEvalResult = {
+    cloudAdd: 0,
+    cloudType: 0,
+    precipAdd: 0,
+    squallAdd: 0,
+    downdraftMs: 0,
+    shelfAdd: 0,
+    coldPoolCoolingC: 0,
+    lightningPotential: 0,
+  };
 
   private accumUpdateSec = 99;
   private lastPressure: PlanetaryPressureField | null = null;
@@ -215,6 +337,7 @@ export class PlanetaryTemperatureField {
     this.texElev = new Float32Array(tCount);
     this.texEffLatDeg = new Float32Array(tCount);
     this.texBalticMask = new Float32Array(tCount);
+    this.texCurrentSstAnom = new Float32Array(tCount);
 
     for (let iy = 0; iy < this.texHeight; iy++) {
       const v = (iy + 0.5) / this.texHeight;
@@ -241,11 +364,28 @@ export class PlanetaryTemperatureField {
         const { effLatDeg, balticMask } = computeEffectiveClimateLat(ll.lat, ll.lon);
         this.texEffLatDeg[idx] = effLatDeg;
         this.texBalticMask[idx] = balticMask;
+        this.texCurrentSstAnom[idx] = computeOceanCurrentSstAnomalyC(ll.lat, ll.lon);
       }
     }
 
     // Populate initial thermal texture at default Midsummer afternoon sun so frame 0 is immediately valid
     this.rebuildThermalTexture(0, 172, normalize3({ x: -0.35, y: 0.52, z: 0.78 }), null, true);
+  }
+
+  /**
+   * Attaches the live advected planetary moisture field (PWAT) for physically coupled
+   * relative humidity, dew-point depression, subtropical aridity, and advection sea-fog.
+   */
+  public attachMoistureField(moisture: PlanetaryMoistureField): void {
+    this.moisture = moisture;
+  }
+
+  /**
+   * Attaches the live mesoscale convective cell system so rain-cooled thunderstorm
+   * downdraft cold pools directly chill the 2m surface air temperature field.
+   */
+  public attachConvectiveCells(cells: ConvectiveCellSystem): void {
+    this.convectiveCells = cells;
   }
 
   /**
@@ -420,9 +560,16 @@ export class PlanetaryTemperatureField {
   }
 
   /**
-   * Computes baseline un-upwelled Sea Surface Temperature (°C) from latitude, season & shelf depth.
+   * Computes baseline un-upwelled Sea Surface Temperature (°C) from latitude, season,
+   * shelf depth, and real Earth warm/cold ocean-current anomalies.
    */
-  private computeAmbientSstC(effLatDeg: number, balticMask: number, depthM: number, nhSeason: number): number {
+  private computeAmbientSstC(
+    effLatDeg: number,
+    balticMask: number,
+    depthM: number,
+    nhSeason: number,
+    currentSstAnom = 0
+  ): number {
     const absLat = Math.abs(effLatDeg);
     const cosLat = Math.cos(absLat * DEG2RAD);
 
@@ -440,13 +587,19 @@ export class PlanetaryTemperatureField {
     const shallowFactor = depthM > 0 ? smoothstep(140.0, 10.0, depthM) : 0.45;
     const shelfShift = shallowFactor * nhSeason * latSeasonSign * 1.45;
 
-    return clamp(latBaseline + seasonalShift + shelfShift, 0.2, 28.5);
+    // Polar winter sea-ice margin chilling above ~72° latitude (down to -1.8°C seawater freezing point)
+    const polarIceFactor = computePolarSeaIceFactor(effLatDeg, nhSeason);
+    const minSst = 0.2 - 2.0 * polarIceFactor;
+    const polarIceCooling = -2.4 * polarIceFactor;
+
+    return clamp(latBaseline + seasonalShift + shelfShift + currentSstAnom + polarIceCooling, minSst, 30.8);
   }
 
   /**
    * Computes Sea Surface Temperature in °C at any 3D point on the globe:
    *  - Latitude baseline (25°C equator -> 14°C mid-lat -> 0.5°C polar)
-   *  - Hemisphere-inverted seasonal cycle (Midsummer Baltic ~18-20°C, Autumn ~12°C, Winter ~2°C)
+   *  - Real Earth warm/cold ocean currents (Gulf Stream, Kuroshio, Warm Pools, California/Canary/Humboldt/Benguela, Labrador/Oyashio)
+   *  - Hemisphere-inverted seasonal cycle (Midsummer Baltic ~18-20°C, Caribbean/Typhoon Alley ~28-30.5°C, Winter Baltic ~2°C)
    *  - Shallow-shelf summer warming / winter cooling
    *  - Minus local Ekman coastal upwelling drop
    */
@@ -456,29 +609,46 @@ export class PlanetaryTemperatureField {
     const ll = dirToLatLon(uVec);
     const { effLatDeg, balticMask } = computeEffectiveClimateLat(ll.lat, ll.lon);
     const nhSeason = computeNhSeasonWave(dayOfYear);
+    const currentSstAnom = computeOceanCurrentSstAnomalyC(ll.lat, ll.lon);
 
-    const ambientSst = this.computeAmbientSstC(effLatDeg, balticMask, geo.depth, nhSeason);
+    const ambientSst = this.computeAmbientSstC(effLatDeg, balticMask, geo.depth, nhSeason, currentSstAnom);
     const { u, v } = dirToEquirectUV(uVec);
     const upwellingDropC = geo.isLand ? 0 : this.sampleUpwellingUV(u, v, geo.coastSdf);
-    return clamp(ambientSst - upwellingDropC, 0.2, 28.5);
+    const minSst = 0.2 - 2.0 * computePolarSeaIceFactor(effLatDeg, nhSeason);
+    return clamp(ambientSst - upwellingDropC, minSst, 30.8);
   }
 
   /**
    * Computes synoptic warm-sector / cold-sector air-mass temperature anomaly (°C)
-   * from nearby cyclones in `pressure.centers` (Norwegian Cyclone Model).
+   * from nearby cyclones in `pressure.centers` (Norwegian Cyclone Model) and
+   * warm-core eye / rain-cooled eyewall thermal signatures for Tropical Cyclones.
    */
   private computeCycloneSectorDeltaC(
     u: Vec3,
     pressure: PlanetaryPressureField | null,
     localizedWeather: boolean
-  ): { warmSector: number; coldSector: number; highFactor: number } {
+  ): {
+    warmSector: number;
+    coldSector: number;
+    highFactor: number;
+    tropicalEyeWarmth: number;
+    tropicalEyewallCooling: number;
+  } {
     if (!pressure || !localizedWeather) {
-      return { warmSector: 0, coldSector: 0, highFactor: 0 };
+      return {
+        warmSector: 0,
+        coldSector: 0,
+        highFactor: 0,
+        tropicalEyeWarmth: 0,
+        tropicalEyewallCooling: 0,
+      };
     }
 
     let warmSector = 0;
     let coldSector = 0;
     let highFactor = 0;
+    let tropicalEyeWarmth = 0;
+    let tropicalEyewallCooling = 0;
 
     for (let i = 0; i < pressure.centers.length; i++) {
       const c = pressure.centers[i];
@@ -488,6 +658,25 @@ export class PlanetaryTemperatureField {
 
       if (c.type === 'H') {
         highFactor = Math.max(highFactor, Math.exp(-Math.pow(r / (c.radiusRad * 0.95), 2.0)));
+        continue;
+      }
+
+      // Warm-core Tropical Cyclones (Hurricanes / Typhoons): skip extratropical frontal sectors!
+      // Instead emit clear subsiding eye warmth (+2.2°C) and rain-cooled eyewall downdraft ring (-2.4°C).
+      if (c.kind === 'tropical') {
+        const eyeR = Math.max(0.012, c.eyeRadiusRad ?? c.radiusRad * 0.16);
+        const tStr = clamp(Math.abs(c.deltaHpa) / 48.0, 0.45, 1.25) * clamp(c.intensity, 0.35, 1.35);
+        const normStr = Math.min(1.0, tStr);
+
+        if (r < eyeR * 1.45) {
+          const eyeMask = 1.0 - smoothstep(eyeR * 0.55, eyeR * 1.25, r);
+          tropicalEyeWarmth = Math.max(tropicalEyeWarmth, eyeMask * normStr);
+        }
+        if (r >= eyeR * 0.65 && r <= eyeR * 3.4) {
+          const innerRamp = smoothstep(eyeR * 0.72, eyeR * 1.18, r);
+          const outerFade = 1.0 - smoothstep(eyeR * 2.1, eyeR * 3.1, r);
+          tropicalEyewallCooling = Math.max(tropicalEyewallCooling, innerRamp * outerFade * normStr);
+        }
         continue;
       }
 
@@ -522,14 +711,18 @@ export class PlanetaryTemperatureField {
       warmSector: clamp(warmSector, 0, 1.2),
       coldSector: clamp(coldSector, 0, 1.2),
       highFactor: clamp(highFactor, 0, 1.0),
+      tropicalEyeWarmth: clamp(tropicalEyeWarmth, 0, 1.0),
+      tropicalEyewallCooling: clamp(tropicalEyewallCooling, 0, 1.0),
     };
   }
 
   /**
    * Computes 2m Air Temperature in °C at any 3D point on the globe:
-   *  - Maritime baseline + continental summer/winter contrast over land
-   *  - 24h diurnal solar cycle with ~2h afternoon thermal lag (±7.5°C land vs ±1.2°C open sea)
+   *  - Maritime baseline (including real Earth ocean currents) + strong continental summer/winter contrast
+   *  - 24h diurnal solar cycle with ~2.2h afternoon thermal lag, subtropical desert extremes & clear/cloudy night IR
    *  - Frontal air-mass contrast (+3.5..+5°C warm front/sector, -4.5..-7°C cold front/behind cyclone)
+   *  - Tropical cyclone warm-core eye (+2.2°C) & rain-cooled eyewall (-2.4°C)
+   *  - Rain-cooled thunderstorm convective cold pools (up to -5.5°C)
    */
   public sampleAirTempC(
     dir: Vec3,
@@ -544,20 +737,25 @@ export class PlanetaryTemperatureField {
     const ll = dirToLatLon(uVec);
     const { effLatDeg, balticMask } = computeEffectiveClimateLat(ll.lat, ll.lon);
     const nhSeason = computeNhSeasonWave(dayOfYear);
+    const currentSstAnom = computeOceanCurrentSstAnomalyC(ll.lat, ll.lon);
 
-    const ambientSst = this.computeAmbientSstC(effLatDeg, balticMask, geo.depth, nhSeason);
+    const ambientSst = this.computeAmbientSstC(effLatDeg, balticMask, geo.depth, nhSeason, currentSstAnom);
     const { u, v } = dirToEquirectUV(uVec);
     const upwellingDropC = geo.isLand ? 0 : this.sampleUpwellingUV(u, v, geo.coastSdf);
+    const pwatMm = this.moisture ? this.moisture.sampleAtUV(u, v).pwatMm : undefined;
+
+    let coldPoolCoolingC = 0;
+    if (this.convectiveCells && this.convectiveCells.hasCellNear(uVec)) {
+      coldPoolCoolingC = this.convectiveCells.evaluateAtDir(uVec, this.tmpConvEval).coldPoolCoolingC;
+    }
 
     const frame = getTangentFrame(uVec);
+    const diurnalIndex = computeDiurnalIndex(uVec, frame.east.x, frame.east.z, sunDir);
     const activePressure = pressure ?? this.lastPressure;
     const sector = this.computeCycloneSectorDeltaC(uVec, activePressure, localizedWeather);
 
     return this.computeAirTempCore(
-      uVec,
-      frame.east.x,
-      frame.east.z,
-      sunDir,
+      diurnalIndex,
       effLatDeg,
       nhSeason,
       ambientSst,
@@ -571,6 +769,10 @@ export class PlanetaryTemperatureField {
       sector.warmSector,
       sector.coldSector,
       sector.highFactor,
+      sector.tropicalEyeWarmth,
+      sector.tropicalEyewallCooling,
+      coldPoolCoolingC,
+      pwatMm,
       false
     );
   }
@@ -580,10 +782,7 @@ export class PlanetaryTemperatureField {
    * When `forceLand = true`, evaluates the local coastal land temperature `T_land` for sea-breeze forcing.
    */
   private computeAirTempCore(
-    u: Vec3,
-    eastX: number,
-    eastZ: number,
-    sunDir: Vec3,
+    diurnalIndex: number,
     effLatDeg: number,
     nhSeason: number,
     ambientSst: number,
@@ -597,29 +796,56 @@ export class PlanetaryTemperatureField {
     warmSector: number,
     coldSector: number,
     highFactor: number,
+    tropicalEyeWarmth: number,
+    tropicalEyewallCooling: number,
+    coldPoolCoolingC: number,
+    pwatMm: number | undefined,
     forceLand: boolean
   ): number {
     const landWeight = forceLand ? 1.0 : smoothstep(-24.0, 42.0, coastSdf);
     const coastalBleed = forceLand ? 0.0 : smoothstep(-165.0, 0.0, coastSdf) * (1.0 - landWeight);
+    const clampedCloud = clamp(cloudCoverage, 0, 1);
 
-    // 24h diurnal solar cycle with ~2.2h afternoon thermal lag (warmest ~14:30, coldest ~05:00)
-    const cosZ = dot3(u, sunDir);
-    const sunEast = sunDir.x * eastX + sunDir.z * eastZ;
-    // Rotate solar phase ~33° toward afternoon (-sunEast = sun in west)
-    const laggedSun = cosZ * 0.8387 - sunEast * 0.5446;
-    const diurnalIndex = clamp(laggedSun * 1.18, -1, 1);
-
-    // Cloud cover damps diurnal heating/cooling swings
-    const cloudDamp = 1.0 - 0.52 * clamp(cloudCoverage, 0, 1);
-    const diurnalAmp = 1.2 + (7.5 - 1.2) * landWeight + coastalBleed * 1.45;
-    const diurnalDelta = diurnalIndex * diurnalAmp * cloudDamp;
-
-    // Continental seasonal land-sea offset (land warmer in summer, significantly colder in winter)
+    // Continental seasonal land-sea offset (land strongly warmer in summer, deeply freezing in winter)
     const latSeasonSign = Math.sin(clamp(effLatDeg / 54.0, -1, 1) * (Math.PI * 0.5));
     const seasonalPos = nhSeason * latSeasonSign; // +1 summer, -1 winter
     const continentalSeasonal =
-      landWeight * (seasonalPos >= 0 ? seasonalPos * 2.8 : seasonalPos * 6.2) +
-      coastalBleed * (seasonalPos >= 0 ? seasonalPos * 0.75 : seasonalPos * 1.25);
+      landWeight * (seasonalPos >= 0 ? seasonalPos * 4.2 : seasonalPos * 8.5) +
+      coastalBleed * (seasonalPos >= 0 ? seasonalPos * 1.05 : seasonalPos * 1.65);
+
+    // Subtropical arid desert regime (|lat| 15°..33°, low moisture):
+    // amplifies daytime solar heating (32-37°C summer afternoons) and clear-sky nocturnal cooling (-8..11°C swing)
+    const absLat = Math.abs(effLatDeg);
+    const subtropBand = smoothstep(10.0, 18.0, absLat) * (1.0 - smoothstep(31.0, 39.0, absLat));
+    let aridDryness = 0;
+    if (subtropBand > 1e-4 && landWeight > 1e-4) {
+      if (pwatMm !== undefined && Number.isFinite(pwatMm)) {
+        aridDryness = clamp(smoothstep(40.0, 16.0, pwatMm) * (1.0 - 0.55 * clampedCloud), 0, 1);
+      } else {
+        aridDryness = clamp((1.0 - 0.85 * clampedCloud) * (0.65 + 0.35 * highFactor), 0, 1);
+      }
+    }
+    const desertWeight = landWeight * subtropBand * aridDryness;
+    const desertHeatBase = desertWeight * (0.55 + 0.95 * Math.max(0, seasonalPos));
+
+    // Cloud cover damps diurnal heating/cooling swings; arid subtropical land has wider clear-sky swing
+    const cloudDamp = 1.0 - 0.52 * clampedCloud;
+    const diurnalAmp = 1.2 + (7.5 - 1.2) * landWeight + coastalBleed * 1.45 + desertWeight * 2.3;
+    const diurnalDelta = diurnalIndex * diurnalAmp * cloudDamp;
+
+    // Explicit nocturnal clear-sky longwave cooling vs. cloud greenhouse blanket (at night: diurnalIndex < 0)
+    let nocturnalRadiative = 0;
+    if (diurnalIndex < 0) {
+      const nightFactor = -diurnalIndex;
+      const landOrCalmBay = clamp(landWeight + coastalBleed * 0.55, 0, 1);
+      const clearSkyFactor = smoothstep(0.32, 0.04, clampedCloud);
+      const thickCloudFactor = smoothstep(0.45, 0.92, clampedCloud);
+      // Clear skies allow extra longwave cooling (-1.4°C over land/calm bays, up to -2.1°C in arid desert)
+      const clearCooling = -nightFactor * clearSkyFactor * landOrCalmBay * (1.4 + 0.7 * desertWeight);
+      // Thick clouds trap outgoing longwave IR at night (+1.3°C greenhouse blanket)
+      const cloudBlanket = nightFactor * thickCloudFactor * landOrCalmBay * 1.3;
+      nocturnalRadiative = clearCooling + cloudBlanket;
+    }
 
     // Subtle elevation lapse rate over hills (-6.5°C / km)
     const lapseDrop = !forceLand && elevationM > 0 ? elevationM * 0.0065 : 0;
@@ -630,6 +856,9 @@ export class PlanetaryTemperatureField {
     const warmSignal = clamp(Math.max(warmFrontStrength, warmSector * 0.92), 0, 1.15);
     const coldSignal = clamp(Math.max(coldFrontStrength, coldSector * 0.96), 0, 1.15);
     let frontalDelta = warmSignal * 4.4 - coldSignal * 5.9;
+
+    // Warm-core Tropical Cyclone eye warmth (+2.2°C) vs. rain-cooled eyewall downdrafts (-2.4°C)
+    const tropicalDelta = tropicalEyeWarmth * 2.2 - tropicalEyewallCooling * 2.4;
 
     // Meridional wind advection (poleward wind brings mild air, equatorward wind brings polar cold)
     const hemiSign = effLatDeg >= 0 ? 1 : -1;
@@ -646,17 +875,24 @@ export class PlanetaryTemperatureField {
     // Slight winter maritime air chill relative to warm water (cold air outbreaks over winter sea)
     const winterMaritimeBias = (1.0 - landWeight) * Math.min(0, seasonalPos) * 1.15;
 
+    // Rain-cooled thunderstorm downdraft cold pool (up to -5.5°C)
+    const coldPoolDelta = forceLand ? 0 : -clamp(coldPoolCoolingC, 0, 5.5);
+
     const airTemp =
       ambientSst +
       diurnalDelta +
+      nocturnalRadiative +
       continentalSeasonal +
+      desertHeatBase +
       frontalDelta +
+      tropicalDelta +
       highRadiative +
       upwellAirCooling +
-      winterMaritimeBias -
+      winterMaritimeBias +
+      coldPoolDelta -
       lapseDrop;
 
-    return clamp(airTemp, -12.0, 34.0);
+    return clamp(airTemp, -18.0, 38.0);
   }
 
   /**
@@ -675,7 +911,9 @@ export class PlanetaryTemperatureField {
     precipitation: number,
     warmFrontStrength: number,
     highFactor: number,
-    windSpeedMs: number
+    windSpeedMs: number,
+    pwatMm?: number,
+    diurnalIndex = 0
   ): {
     dewPointC: number;
     airSeaDeltaC: number;
@@ -686,18 +924,23 @@ export class PlanetaryTemperatureField {
   } {
     const airSeaDeltaC = airTempC - sstC;
 
-    // Estimate near-surface relative humidity [0.28..0.99]
+    // Estimate near-surface relative humidity, coupled with live advected PWAT when attached
     const landWeight = smoothstep(-18.0, 40.0, coastSdf);
     let rh = 0.80 - 0.18 * landWeight;
     rh += 0.10 * clamp(cloudCoverage, 0, 1) + 0.10 * clamp(precipitation, 0, 1) + 0.08 * warmFrontStrength;
     rh -= 0.12 * highFactor * (0.4 + 0.6 * landWeight);
+
+    if (pwatMm !== undefined && Number.isFinite(pwatMm)) {
+      const pwatRh = clamp(pwatMm / Math.max(6.0, saturationPwatMm(airTempC)), 0.18, 0.99);
+      rh = rh * 0.45 + pwatRh * 0.55;
+    }
 
     // Over cold water, marine boundary-layer cooling drives RH smoothly toward saturation (100%)
     if (!isLand && airSeaDeltaC > 0) {
       const coolingSat = smoothstep(0.5, 5.2, airSeaDeltaC) * 0.18 + smoothstep(1.5, 5.5, upwellingDropC) * 0.09;
       rh += coolingSat;
     }
-    rh = clamp(rh, 0.25, 0.992);
+    rh = clamp(rh, 0.18, 0.992);
 
     // Magnus-Tetens dew point formula
     const a = 17.27;
@@ -714,23 +957,34 @@ export class PlanetaryTemperatureField {
       const dewSpread = Math.max(0, airTempC - dewPointC);
       const moistureSupport = smoothstep(5.4, 0.7, dewSpread);
 
+      // Subtle early-morning coastal radiation/advection fog boost near dawn (diurnalIndex < -0.35, calm winds) over cool bays
+      let dawnCoastalBoost = 0;
+      if (diurnalIndex < -0.35) {
+        const dawnStrength = smoothstep(-0.35, -0.78, diurnalIndex);
+        const calmWind = smoothstep(6.5, 2.2, windSpeedMs);
+        const coolBayMask = smoothstep(-95.0, -8.0, coastSdf) * smoothstep(22.0, 11.0, sstC);
+        const nearSatSupport = smoothstep(0.0, 2.4, airSeaDeltaC + 1.2) * (0.35 + 0.65 * moistureSupport);
+        dawnCoastalBoost = dawnStrength * calmWind * coolBayMask * nearSatSupport * 0.34;
+      }
+
       // Gentle wind-mixing dissipation above ~24 kt (~12.3 m/s): smoothstep(15, 8, windSpeedMs)
       const windMixFactor = smoothstep(15.0, 8.0, windSpeedMs);
 
-      // Coherent 3D spherical patchiness so fog forms distinct, navigable drifting banks
-      const drift = simTimeSec * 0.0032;
-      const n1 = fbm2D(u.x * 11.5 + drift, u.z * 11.5 + u.y * 8.4 - drift * 0.55, 3);
-      const n2 = fbm2D(u.z * 15.2 - drift * 0.75, u.y * 15.2 + u.x * 9.2 + 3.7, 2);
-      const bankNoise = n1 * 0.65 + n2 * 0.35;
-      const fogBankMask = smoothstep(-0.20, 0.34, bankNoise);
-
       const coastFade = smoothstep(0.0, -14.0, coastSdf);
       const rawFog =
-        clamp(inversionTrigger * 0.92 + upwellBoost, 0, 1) *
+        clamp(inversionTrigger * 0.92 + upwellBoost + dawnCoastalBoost, 0, 1) *
         (0.42 + 0.58 * moistureSupport) *
         windMixFactor;
 
-      marineFogDensity = clamp(rawFog * (0.12 + 1.02 * fogBankMask) * coastFade, 0, 1);
+      if (rawFog > 1e-4 && coastFade > 1e-4) {
+        // Coherent 3D spherical patchiness so fog forms distinct, navigable drifting banks
+        const drift = simTimeSec * 0.0032;
+        const n1 = fbm2D(u.x * 11.5 + drift, u.z * 11.5 + u.y * 8.4 - drift * 0.55, 3);
+        const n2 = fbm2D(u.z * 15.2 - drift * 0.75, u.y * 15.2 + u.x * 9.2 + 3.7, 2);
+        const bankNoise = n1 * 0.65 + n2 * 0.35;
+        const fogBankMask = smoothstep(-0.20, 0.34, bankNoise);
+        marineFogDensity = clamp(rawFog * (0.12 + 1.02 * fogBankMask) * coastFade, 0, 1);
+      }
     }
 
     // Monin-Obukhov boundary-layer stability multipliers on gusts & 10m wind coupling:
@@ -791,21 +1045,27 @@ export class PlanetaryTemperatureField {
     const ll = dirToLatLon(uVec);
     const { effLatDeg, balticMask } = computeEffectiveClimateLat(ll.lat, ll.lon);
     const nhSeason = computeNhSeasonWave(dayOfYear);
+    const currentSstAnom = computeOceanCurrentSstAnomalyC(ll.lat, ll.lon);
 
-    const ambientSst = this.computeAmbientSstC(effLatDeg, balticMask, geo.depth, nhSeason);
+    const ambientSst = this.computeAmbientSstC(effLatDeg, balticMask, geo.depth, nhSeason, currentSstAnom);
     const { u, v } = dirToEquirectUV(uVec);
     const upwellingDropC = geo.isLand ? 0 : this.sampleUpwellingUV(u, v, geo.coastSdf);
-    const sstC = clamp(ambientSst - upwellingDropC, 0.2, 28.5);
+    const minSst = 0.2 - 2.0 * computePolarSeaIceFactor(effLatDeg, nhSeason);
+    const sstC = clamp(ambientSst - upwellingDropC, minSst, 30.8);
+    const pwatMm = this.moisture ? this.moisture.sampleAtUV(u, v).pwatMm : undefined;
+
+    let coldPoolCoolingC = 0;
+    if (this.convectiveCells && this.convectiveCells.hasCellNear(uVec)) {
+      coldPoolCoolingC = this.convectiveCells.evaluateAtDir(uVec, this.tmpConvEval).coldPoolCoolingC;
+    }
 
     const frame = getTangentFrame(uVec);
+    const diurnalIndex = computeDiurnalIndex(uVec, frame.east.x, frame.east.z, sunDir);
     const activePressure = pressure ?? this.lastPressure;
     const sector = this.computeCycloneSectorDeltaC(uVec, activePressure, localizedWeather);
 
     const airTempC = this.computeAirTempCore(
-      uVec,
-      frame.east.x,
-      frame.east.z,
-      sunDir,
+      diurnalIndex,
       effLatDeg,
       nhSeason,
       ambientSst,
@@ -819,6 +1079,10 @@ export class PlanetaryTemperatureField {
       sector.warmSector,
       sector.coldSector,
       sector.highFactor,
+      sector.tropicalEyeWarmth,
+      sector.tropicalEyewallCooling,
+      coldPoolCoolingC,
+      pwatMm,
       false
     );
 
@@ -843,7 +1107,9 @@ export class PlanetaryTemperatureField {
       pressureSample.precipitation,
       pressureSample.warmFrontStrength,
       sector.highFactor,
-      windSpeedMs
+      windSpeedMs,
+      pwatMm,
+      diurnalIndex
     );
 
     // Real temperature-driven coastal sea-breeze / land-breeze velocity (m/s) from local (T_land - T_sst)
@@ -856,10 +1122,7 @@ export class PlanetaryTemperatureField {
 
     if (coastEnv > 1e-4) {
       const tLandLocal = this.computeAirTempCore(
-        uVec,
-        frame.east.x,
-        frame.east.z,
-        sunDir,
+        diurnalIndex,
         effLatDeg,
         nhSeason,
         ambientSst,
@@ -873,6 +1136,10 @@ export class PlanetaryTemperatureField {
         sector.warmSector,
         sector.coldSector,
         sector.highFactor,
+        sector.tropicalEyeWarmth,
+        sector.tropicalEyewallCooling,
+        0,
+        pwatMm,
         true
       );
       const landSeaDiffC = tLandLocal - sstC;
@@ -933,6 +1200,9 @@ export class PlanetaryTemperatureField {
       ? pressure.weatherData
       : null;
     const nhSeason = computeNhSeasonWave(dayOfYear);
+    const moisture = this.moisture;
+    const convective = this.convectiveCells;
+    const tmpConv = this.tmpConvEval;
     const tmpDir: Vec3 = { x: 0, y: 0, z: 0 };
 
     for (let idx = 0; idx < count; idx++) {
@@ -944,23 +1214,36 @@ export class PlanetaryTemperatureField {
       const isLand = sdf >= 0;
       const effLatDeg = this.texEffLatDeg[idx];
       const balticMask = this.texBalticMask[idx];
+      const u = this.texU[idx];
+      const v = this.texV[idx];
 
-      const ambientSst = this.computeAmbientSstC(effLatDeg, balticMask, this.texDepth[idx], nhSeason);
-      const upwellingDropC = isLand ? 0 : this.sampleUpwellingUV(this.texU[idx], this.texV[idx], sdf);
-      const sstC = clamp(ambientSst - upwellingDropC, 0.2, 28.5);
+      const ambientSst = this.computeAmbientSstC(
+        effLatDeg,
+        balticMask,
+        this.texDepth[idx],
+        nhSeason,
+        this.texCurrentSstAnom[idx]
+      );
+      const upwellingDropC = isLand ? 0 : this.sampleUpwellingUV(u, v, sdf);
+      const minSst = 0.2 - 2.0 * computePolarSeaIceFactor(effLatDeg, nhSeason);
+      const sstC = clamp(ambientSst - upwellingDropC, minSst, 30.8);
 
       const p = idx * 4;
       const cloudCoverage = weatherData ? weatherData[p + 0] / 255.0 : 0.35;
       const precipitation = weatherData ? weatherData[p + 2] / 255.0 : 0.0;
       const windSpeedMs = weatherData ? (weatherData[p + 3] / 255.0) * 24.0 : 5.5;
 
+      const pwatMm = moisture ? moisture.sampleAtUV(u, v).pwatMm : undefined;
+      let coldPoolCoolingC = 0;
+      if (convective && convective.hasCellNear(tmpDir)) {
+        coldPoolCoolingC = convective.evaluateAtDir(tmpDir, tmpConv).coldPoolCoolingC;
+      }
+
+      const diurnalIndex = computeDiurnalIndex(tmpDir, this.texEastX[idx], this.texEastZ[idx], sunDir);
       const sector = this.computeCycloneSectorDeltaC(tmpDir, pressure, localizedWeather);
 
       const airTempC = this.computeAirTempCore(
-        tmpDir,
-        this.texEastX[idx],
-        this.texEastZ[idx],
-        sunDir,
+        diurnalIndex,
         effLatDeg,
         nhSeason,
         ambientSst,
@@ -974,6 +1257,10 @@ export class PlanetaryTemperatureField {
         sector.warmSector,
         sector.coldSector,
         sector.highFactor,
+        sector.tropicalEyeWarmth,
+        sector.tropicalEyewallCooling,
+        coldPoolCoolingC,
+        pwatMm,
         false
       );
 
@@ -989,7 +1276,9 @@ export class PlanetaryTemperatureField {
         precipitation,
         sector.warmSector * 0.85,
         sector.highFactor,
-        windSpeedMs
+        windSpeedMs,
+        pwatMm,
+        diurnalIndex
       );
 
       const rNorm = clamp((sstC + 2.0) / 34.0, 0, 1);
@@ -1078,6 +1367,6 @@ export class PlanetaryTemperatureField {
     }
 
     // Ultimate fallback: Gotland West (Visby) navigable coastal water
-    return dirToLatLon(this.geography.clampDirToNearestWater(latLonToDir(17.5, -8.5)));
+    return dirToLatLon(this.geography.clampDirToNearestWater(latLonToDir(57.2, 17.8)));
   }
 }

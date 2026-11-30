@@ -10,6 +10,7 @@ import {
   surfaceDistance,
 } from './planetMath';
 import { PlanetaryPressureField, PressureSystemCenter } from './pressureField';
+import type { ConvectiveCellSystem } from './convectiveCells';
 
 export const MAX_LIGHTNING_FLASHES = 6;
 
@@ -143,7 +144,8 @@ export class LightningEngine {
     timeScale: number,
     focusDir: Vec3,
     pressure: PlanetaryPressureField,
-    sampleStormCell: (dir: Vec3) => StormCellSample
+    sampleStormCell: (dir: Vec3) => StormCellSample,
+    convectiveCells?: ConvectiveCellSystem
   ): void {
     // Freeze active flashes cleanly when simulation is paused
     if (timeScale === 0) {
@@ -171,10 +173,10 @@ export class LightningEngine {
       this.trySpawnLocalStrike(focusNorm, simTimeSec, sampleStormCell);
     }
 
-    // 3. Zone B: Planetary Storm Systems (active 'L' cyclone cold fronts & comma heads)
+    // 3. Zone B: Planetary Storm Systems (extratropical fronts, hurricane eyewalls & mature discrete convective cells)
     this.globalCooldownSec -= safeDt * timeRateBoost;
     if (this.globalCooldownSec <= 0) {
-      this.trySpawnPlanetaryStrike(focusNorm, simTimeSec, pressure, sampleStormCell);
+      this.trySpawnPlanetaryStrike(focusNorm, simTimeSec, pressure, sampleStormCell, convectiveCells);
     }
 
     // 4. Sync GPU buffers and instantaneous directional glint near focusDir
@@ -299,53 +301,79 @@ export class LightningEngine {
     focusDir: Vec3,
     simTimeSec: number,
     pressure: PlanetaryPressureField,
-    sampleStormCell: (dir: Vec3) => StormCellSample
+    sampleStormCell: (dir: Vec3) => StormCellSample,
+    convectiveCells?: ConvectiveCellSystem
   ): void {
-    // Collect active Low-pressure cyclones
+    // Collect active Low-pressure cyclones (extratropical + tropical) and mature discrete thunderstorm cells
     const lows: PressureSystemCenter[] = [];
     for (let i = 0; i < pressure.centers.length; i++) {
       const c = pressure.centers[i];
       if (c.type === 'L') lows.push(c);
     }
+    const matureCells = convectiveCells
+      ? convectiveCells.cells.filter((cell) => cell.stage === 'mature' && cell.liveIntensity > 0.45)
+      : [];
 
-    if (lows.length === 0) {
+    if (lows.length === 0 && matureCells.length === 0) {
       this.globalCooldownSec = 1.5;
       return;
     }
 
-    // Try up to 3 candidate spots across planetary cyclone cold fronts & comma heads
+    // Try up to 3 candidate spots across planetary fronts, hurricane eyewalls & mature convective cells
     let bestDir: Vec3 | null = null;
     let bestCharge = 0;
 
     for (let attempt = 0; attempt < 3; attempt++) {
-      const cyclone = lows[Math.floor(this.rng() * lows.length)];
-      const h = cyclone.lat >= 0 ? 1 : -1;
-      const frame = getTangentFrame(cyclone.dir);
+      let candidateDir: Vec3;
 
-      let r: number;
-      let az: number;
-      if (this.rng() < 0.76) {
-        // Along the trailing Cold Front cumulonimbus arc (matches PlanetaryPressureField geometry)
-        r = 0.09 + this.rng() * 0.48;
-        const coldAz = h > 0 ? (196 + r * 68) * DEG2RAD : (344 - r * 68) * DEG2RAD;
-        const crossJitter = ((this.rng() - 0.5) * 0.10) / Math.max(r, 0.08);
-        az = coldAz + crossJitter;
+      if (matureCells.length > 0 && (lows.length === 0 || this.rng() < 0.34)) {
+        // Strike directly inside an active mature discrete convective thunderstorm cell!
+        const cellObj = matureCells[Math.floor(this.rng() * matureCells.length)];
+        const frame = getTangentFrame(cellObj.dir);
+        const r = this.rng() * cellObj.radiusRad * 0.72;
+        const az = this.rng() * Math.PI * 2;
+        const cosR = Math.cos(r);
+        const sinR = Math.sin(r);
+        candidateDir = normalize3({
+          x: cellObj.dir.x * cosR + (frame.east.x * Math.sin(az) + frame.north.x * Math.cos(az)) * sinR,
+          y: cellObj.dir.y * cosR + (frame.east.y * Math.sin(az) + frame.north.y * Math.cos(az)) * sinR,
+          z: cellObj.dir.z * cosR + (frame.east.z * Math.sin(az) + frame.north.z * Math.cos(az)) * sinR,
+        });
       } else {
-        // Inside the active convective Comma Head core
-        r = 0.05 + this.rng() * 0.21;
-        az = this.rng() * Math.PI * 2;
+        const cyclone = lows[Math.floor(this.rng() * lows.length)];
+        const h = cyclone.lat >= 0 ? 1 : -1;
+        const frame = getTangentFrame(cyclone.dir);
+
+        let r: number;
+        let az: number;
+        if (cyclone.kind === 'tropical') {
+          // Warm-core Tropical Cyclone: intense lightning ring around the eyewall & inner spiral rainbands!
+          const eyeR = cyclone.eyeRadiusRad ?? 0.028;
+          r = eyeR * (1.08 + this.rng() * 1.45);
+          az = this.rng() * Math.PI * 2;
+        } else if (this.rng() < 0.76) {
+          // Along the trailing Cold Front cumulonimbus arc (matches PlanetaryPressureField geometry)
+          r = 0.09 + this.rng() * 0.48;
+          const coldAz = h > 0 ? (196 + r * 68) * DEG2RAD : (344 - r * 68) * DEG2RAD;
+          const crossJitter = ((this.rng() - 0.5) * 0.10) / Math.max(r, 0.08);
+          az = coldAz + crossJitter;
+        } else {
+          // Inside the active convective Comma Head core
+          r = 0.05 + this.rng() * 0.21;
+          az = this.rng() * Math.PI * 2;
+        }
+
+        const dE = Math.sin(az);
+        const dN = Math.cos(az);
+        const cosR = Math.cos(r);
+        const sinR = Math.sin(r);
+
+        candidateDir = normalize3({
+          x: cyclone.dir.x * cosR + (frame.east.x * dE + frame.north.x * dN) * sinR,
+          y: cyclone.dir.y * cosR + (frame.east.y * dE + frame.north.y * dN) * sinR,
+          z: cyclone.dir.z * cosR + (frame.east.z * dE + frame.north.z * dN) * sinR,
+        });
       }
-
-      const dE = Math.sin(az);
-      const dN = Math.cos(az);
-      const cosR = Math.cos(r);
-      const sinR = Math.sin(r);
-
-      const candidateDir = normalize3({
-        x: cyclone.dir.x * cosR + (frame.east.x * dE + frame.north.x * dN) * sinR,
-        y: cyclone.dir.y * cosR + (frame.east.y * dE + frame.north.y * dN) * sinR,
-        z: cyclone.dir.z * cosR + (frame.east.z * dE + frame.north.z * dN) * sinR,
-      });
 
       // Keep global flashes outside the immediate local zone so both zones complement each other cleanly
       if (surfaceDistance(focusDir, candidateDir) < 550.0) {

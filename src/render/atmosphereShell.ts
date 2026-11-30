@@ -193,9 +193,9 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
       advU = advU * ct + cross(k, advU) * st + k * dot(k, advU) * (1.0 - ct);
     }
 
-    // Zonal planetary wind shear: mid-latitude Westerlies push clouds eastward; equatorial Trades westward!
-    float zonalRate = mix(-0.32, 1.05, smoothstep(0.14, 0.56, abs(u.y)));
-    float spinAng = -uCloudSpin * zonalRate;
+    // Smooth planetary billow drift (exact trade-wind westward vs westerly eastward transport is driven by uWeatherTex,
+    // so rotating the 3D detail noise cleanly without differential latitudinal shear prevents barber-pole streaking at 1200x!)
+    float spinAng = -uCloudSpin;
     float cs = cos(spinAng);
     float sn = sin(spinAng);
     vec3 rotU = vec3(advU.x * cs - advU.z * sn, advU.y, advU.x * sn + advU.z * cs);

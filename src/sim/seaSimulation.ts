@@ -1,6 +1,8 @@
 import { BalticGeography, BALTIC_PRESETS } from './balticGeography';
 import { LocalWeatherSample, PlanetaryPressureField } from './pressureField';
 import { PlanetaryTemperatureField, ThermalSample } from './temperatureField';
+import { MoistureSample, PlanetaryMoistureField } from './moistureField';
+import { ConvectiveCellSystem, ConvectiveEnvSample } from './convectiveCells';
 import { SphericalSwellGrid, SwellGridSample } from './swellGrid';
 import { LightningEngine } from './lightningEngine';
 import { AtmosphereEngine } from './atmosphereEngine';
@@ -23,6 +25,7 @@ import {
 import {
   PLANET_RADIUS,
   dirToLatLon,
+  dot3,
   getTangentFrame,
   latLonToDir,
   normalize3,
@@ -48,6 +51,8 @@ export class SeaSimulation {
   public readonly geography: BalticGeography;
   public readonly pressure: PlanetaryPressureField;
   public readonly temperature: PlanetaryTemperatureField;
+  public readonly moisture: PlanetaryMoistureField;
+  public readonly convectiveCells: ConvectiveCellSystem;
   public readonly atmosphere: AtmosphereEngine;
   public readonly wind: WindEngine;
   public readonly swellGrid: SphericalSwellGrid;
@@ -84,7 +89,16 @@ export class SeaSimulation {
     this.geography = new BalticGeography();
     this.pressure = new PlanetaryPressureField(this.geography);
     this.temperature = new PlanetaryTemperatureField(this.geography);
+    this.moisture = new PlanetaryMoistureField(this.geography);
+    this.convectiveCells = new ConvectiveCellSystem();
+
+    // Two-way cross-coupling between pressure, temperature, advected PWAT moisture & convective cells
     this.pressure.attachTemperatureField(this.temperature);
+    this.pressure.attachMoistureField(this.moisture);
+    this.pressure.attachConvectiveCells(this.convectiveCells);
+    this.temperature.attachMoistureField(this.moisture);
+    this.temperature.attachConvectiveCells(this.convectiveCells);
+
     this.atmosphere = new AtmosphereEngine();
     this.wind = new WindEngine(this.geography, this.pressure, this.temperature);
     this.swellGrid = new SphericalSwellGrid(this.geography, this.wind, 0);
@@ -96,7 +110,41 @@ export class SeaSimulation {
 
     const start = BALTIC_PRESETS[0];
     this.teleportToLatLon(start.lat, start.lon);
+
+    // Seed initial staggered discrete thunderstorm cells across high-CAPE tropical, afternoon & frontal zones
+    this.convectiveCells.seedInitialCells(this.sampleConvectiveEnv);
+    this.pressure.forceRefresh(
+      this.atmosphere.state.sunDir,
+      this.simTimeSec,
+      this.config.cloudCover,
+      this.config.localizedWeather,
+      this.config.dayOfYear
+    );
+    this.temperature.forceRefresh(
+      this.simTimeSec,
+      this.config.dayOfYear,
+      this.atmosphere.state.sunDir,
+      this.pressure,
+      this.config.localizedWeather
+    );
   }
+
+  private readonly sampleConvectiveEnv = (dir: Vec3): ConvectiveEnvSample => {
+    const geo = this.geography.sampleDir(dir);
+    const wx = this.sampleLocalWeatherAtDir(dir);
+    const m = this.moisture.sampleAtDir(dir);
+    const highSubsidence = wx.pressureHpa > 1018 ? Math.min(1, (wx.pressureHpa - 1018) / 16) : 0;
+    return {
+      cape: wx.cape,
+      pwatMm: m.pwatMm,
+      windEastMs: wx.windEastMs,
+      windSouthMs: wx.windSouthMs,
+      coldFront: wx.coldFrontStrength,
+      highSubsidence,
+      isLand: geo.isLand,
+      sunElevation: dot3(normalize3(dir), this.atmosphere.state.sunDir),
+    };
+  };
 
   public teleportToLatLon(lat: number, lon: number): void {
     this.teleportToDir(latLonToDir(lat, lon));
@@ -212,6 +260,89 @@ export class SeaSimulation {
     );
   }
 
+  /** Immediately syncs sun declination, air/sea temperature, snowline & fronts after time-of-day or season changes (works even while Paused!) */
+  public setTimeAndSeason(timeHours: number, dayOfYear: number): void {
+    this.config.timeHours = ((timeHours % 24) + 24) % 24;
+    this.config.dayOfYear = (((Math.round(dayOfYear) - 1) % 365) + 365) % 365 + 1;
+
+    const focusWx = this.sampleLocalWeatherAtDir(this.focusDir);
+    const localCloudForLight = this.config.localizedWeather ? focusWx.cloudCoverage : this.config.cloudCover;
+    this.atmosphere.compute(
+      this.config.timeHours,
+      this.config.dayOfYear,
+      this.focusDir,
+      localCloudForLight,
+      this.config.haze
+    );
+    // Refresh temperature first with updated sunDir & dayOfYear so pressure/CAPE/snowline read fresh thermal data!
+    this.temperature.forceRefresh(
+      this.simTimeSec,
+      this.config.dayOfYear,
+      this.atmosphere.state.sunDir,
+      this.pressure,
+      this.config.localizedWeather
+    );
+    this.pressure.forceRefresh(
+      this.atmosphere.state.sunDir,
+      this.simTimeSec,
+      this.config.cloudCover,
+      this.config.localizedWeather,
+      this.config.dayOfYear
+    );
+    this.wind.update(
+      this.simTimeSec,
+      this.config.windSpeedKnots,
+      this.config.windFromDeg,
+      this.config.dynamicWeather,
+      this.config.localizedWeather,
+      this.atmosphere.state.sunDir,
+      this.config.cloudCover,
+      this.config.dayOfYear
+    );
+  }
+
+  public setTimeHours(timeHours: number): void {
+    this.setTimeAndSeason(timeHours, this.config.dayOfYear);
+  }
+
+  public setDayOfYear(dayOfYear: number): void {
+    this.setTimeAndSeason(this.config.timeHours, dayOfYear);
+  }
+
+  /** Spawns a localized Warm-Core Hurricane / Typhoon right next to the current focus area */
+  public spawnHurricaneHere(category = 3): void {
+    this.config.localizedWeather = true;
+    this.pressure.spawnTropicalCycloneAt(this.focusDir, category);
+    this.temperature.forceRefresh(
+      this.simTimeSec,
+      this.config.dayOfYear,
+      this.atmosphere.state.sunDir,
+      this.pressure,
+      true
+    );
+    this.pressure.forceRefresh(
+      this.atmosphere.state.sunDir,
+      this.simTimeSec,
+      this.config.cloudCover,
+      true,
+      this.config.dayOfYear
+    );
+    this.swellGrid.refreshWindField(this.wind, this.simTimeSec);
+  }
+
+  public jumpToHurricane(): { lat: number; lon: number } {
+    let ll = this.pressure.getBestTropicalLatLon(this.focusDir);
+    if (!ll) {
+      // If none currently active (e.g. deep off-season), spawn a fresh warm-ocean tropical cyclone in the summer hemisphere!
+      const nhSummer = Math.cos(((this.config.dayOfYear - 188) / 365) * Math.PI * 2) >= 0;
+      const seedDir = nhSummer ? latLonToDir(18.5, -62.0) : latLonToDir(-16.5, 154.0);
+      this.pressure.spawnTropicalCycloneAt(seedDir, 3);
+      ll = this.pressure.getBestTropicalLatLon(this.focusDir) ?? { lat: 18.5, lon: -62.0 };
+    }
+    this.teleportToLatLon(ll.lat, ll.lon);
+    return dirToLatLon(this.focusDir);
+  }
+
   public jumpToWeatherZone(type: 'L' | 'H'): { lat: number; lon: number } {
     const ll = this.pressure.getBestZoneLatLon(type, this.focusDir);
     this.teleportToLatLon(ll.lat, ll.lon);
@@ -252,9 +383,11 @@ export class SeaSimulation {
     const nextDir = this.ocean.triggerCrossSeaShift(this.config.windFromDeg);
     this.config.windFromDeg = Math.round(nextDir);
     if (this.config.localizedWeather) {
-      const c = this.pressure.centers[0];
-      c.lon = ((c.lon + 26 + 180) % 360) - 180;
-      c.dir = latLonToDir(c.lat, c.lon);
+      const c = this.pressure.centers.find((sys) => sys.type === 'L') ?? this.pressure.centers[0];
+      if (c) {
+        c.lon = ((c.lon + 26 + 180) % 360) - 180;
+        c.dir = latLonToDir(c.lat, c.lon);
+      }
       this.pressure.forceRefresh(
         this.atmosphere.state.sunDir,
         this.simTimeSec,
@@ -267,9 +400,9 @@ export class SeaSimulation {
 
   /**
    * Full-Simulation Time-Scaled Step:
-   *  - timeScale === 0 (Pause): Freezes waves, fronts, clouds, lightning, currents & vessels cleanly!
-   *  - timeScale > 0 (1x..1200x): Accelerates 24h cycle, cyclone drift/occlusion, SST upwelling,
-   *    swell propagation, wave growth/phase, lightning cadence, and sub-stepped 6-DOF hull/buoy physics!
+   *  - timeScale === 0 (Pause): Freezes waves, fronts, moisture, cells, clouds, lightning, currents & vessels cleanly!
+   *  - timeScale > 0 (1x..1200x): Accelerates 24h cycle + calendar dayOfYear rollover, emergent cyclogenesis/hurricanes,
+   *    advected PWAT moisture & 24h rainfall, 35-65min convective cells, SST upwelling, swell grid, wave growth & 6-DOF physics!
    */
   public step(dt: number): void {
     const realDt = Math.min(dt, 0.06);
@@ -280,7 +413,14 @@ export class SeaSimulation {
     const localCloudForLight = this.config.localizedWeather ? focusWx.cloudCoverage : this.config.cloudCover;
 
     if (scale > 0) {
-      this.config.timeHours = (this.config.timeHours + (realDt * scale) / 3600) % 24;
+      const nextHours = this.config.timeHours + (realDt * scale) / 3600;
+      if (nextHours >= 24) {
+        const daysElapsed = Math.floor(nextHours / 24);
+        this.config.dayOfYear = ((this.config.dayOfYear - 1 + daysElapsed) % 365) + 1;
+        this.config.timeHours = nextHours - daysElapsed * 24;
+      } else {
+        this.config.timeHours = nextHours;
+      }
     }
 
     this.atmosphere.compute(
@@ -299,10 +439,22 @@ export class SeaSimulation {
 
     // Multi-rate numerically stable time acceleration:
     //  - Waves roll up to 16x smoothly without strobing; wave energy grows/decays up to 300x to track rushing fronts!
-    //  - Weather fronts, occlusion lifecycle, upwelling & swell grid scale cleanly up to full 1200x!
+    //  - Weather fronts, emergent cyclones/hurricanes, PWAT advection, convective cells, upwelling & swell scale up to 1200x!
     const wavePhaseDt = realDt * Math.min(scale, 16);
     const waveEnvDt = realDt * Math.min(scale, 300);
     this.simTimeSec += wavePhaseDt;
+
+    this.moisture.step(
+      realDt,
+      scale,
+      this.pressure,
+      this.temperature,
+      this.atmosphere.state.sunDir,
+      this.config.dayOfYear,
+      this.config.localizedWeather
+    );
+
+    this.convectiveCells.step(realDt, scale, this.sampleConvectiveEnv);
 
     this.pressure.step(
       realDt,
@@ -339,7 +491,7 @@ export class SeaSimulation {
     this.swellGrid.step(realDt, this.wind, this.simTimeSec, scale);
     this.ocean.step(wavePhaseDt, this.focusDir, this.simTimeSec, this.config.waveScale, waveEnvDt);
 
-    // Charge-separation gated thunderstorm lightning engine
+    // Charge-separation gated thunderstorm lightning engine (local + fronts + hurricane eyewalls + discrete convective cells)
     this.lightning.step(
       realDt,
       this.simTimeSec,
@@ -355,7 +507,8 @@ export class SeaSimulation {
           cape: wx.cape,
           airTempC: th.airTempC,
         };
-      }
+      },
+      this.convectiveCells
     );
 
     // Sub-step 6-DOF rigid bodies safely (<= 0.04s per substep) so vessels accelerate smoothly up to 12x with ZERO NaNs!
@@ -397,6 +550,10 @@ export class SeaSimulation {
 
   public sampleSwellAtDir(dir: Vec3): SwellGridSample {
     return this.swellGrid.sampleAtDir(dir);
+  }
+
+  public sampleMoistureAtDir(dir: Vec3): MoistureSample {
+    return this.moisture.sampleAtDir(dir);
   }
 
   public getFocusLatLon(): LatLon {

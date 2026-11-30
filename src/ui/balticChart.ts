@@ -3,7 +3,7 @@ import { BALTIC_PRESETS } from '../sim/balticGeography';
 import { clamp } from '../sim/noise';
 import { dirToEquirectUV, dot3, equirectUVToDir, latLonToDir } from '../sim/planetMath';
 
-export type GlobeMapLayer = 'radar' | 'sst' | 'swell';
+export type GlobeMapLayer = 'radar' | 'sst' | 'pwat' | 'swell';
 
 interface MapWindParticle {
   u: number;
@@ -29,9 +29,13 @@ export class BalticChartView {
   private swellCanvas: HTMLCanvasElement;
   private swellCtx: CanvasRenderingContext2D;
   private swellImgData: ImageData;
+  private moistureCanvas: HTMLCanvasElement;
+  private moistureCtx: CanvasRenderingContext2D;
+  private moistureImgData: ImageData;
   private lastWxVersion = -1;
   private lastThermalVersion = -1;
   private lastSwellVersion = -1;
+  private lastMoistureVersion = -1;
   private particles: MapWindParticle[] = [];
   private onTeleportDir: (lat: number, lon: number) => void;
 
@@ -63,6 +67,12 @@ export class BalticChartView {
     this.swellCtx = this.swellCanvas.getContext('2d')!;
     this.swellImgData = this.swellCtx.createImageData(sim.swellGrid.width, sim.swellGrid.height);
 
+    this.moistureCanvas = document.createElement('canvas');
+    this.moistureCanvas.width = sim.moisture.width;
+    this.moistureCanvas.height = sim.moisture.height;
+    this.moistureCtx = this.moistureCanvas.getContext('2d')!;
+    this.moistureImgData = this.moistureCtx.createImageData(sim.moisture.width, sim.moisture.height);
+
     for (let i = 0; i < 110; i++) {
       this.particles.push({
         u: Math.random(),
@@ -87,6 +97,7 @@ export class BalticChartView {
     this.lastWxVersion = -1;
     this.lastThermalVersion = -1;
     this.lastSwellVersion = -1;
+    this.lastMoistureVersion = -1;
   }
 
   private prerenderBaseMap(): HTMLCanvasElement {
@@ -293,6 +304,116 @@ export class BalticChartView {
     this.swellCtx.putImageData(this.swellImgData, 0, 0);
   }
 
+  private refreshMoistureOverlay(): void {
+    const mf = this.sim.moisture;
+    if (mf.moistureVersion === this.lastMoistureVersion) return;
+    this.lastMoistureVersion = mf.moistureVersion;
+
+    const src = mf.moistureData;
+    const dst = this.moistureImgData.data;
+    const count = mf.width * mf.height;
+
+    for (let i = 0; i < count; i++) {
+      const b = i * 4;
+      const pwatNorm = src[b + 0] / 255; // pwatMm / 68
+      const conv = (src[b + 1] / 255) * 2.0 - 1.0; // [-1..+1]
+      const rain24 = src[b + 2] / 255; // rainAccumMm / 100
+
+      if (pwatNorm < 0.16 && rain24 < 0.05) {
+        dst[b + 3] = 0;
+        continue;
+      }
+
+      // Base atmospheric PWAT moisture palette: deep slate-blue -> humid teal -> bright cyan Atmospheric River
+      const p = clamp((pwatNorm - 0.14) / 0.78, 0, 1);
+      let r = Math.round(16 + p * 22);
+      let g = Math.round(78 + p * 145);
+      let bl = Math.round(145 + p * 105);
+      let alpha = clamp(0.14 + p * 0.52, 0, 0.68);
+
+      // Highlight active Moisture Convergence / Atmospheric Rivers with luminous aqua-white glow
+      if (conv > 0.12 && pwatNorm > 0.36) {
+        const ar = clamp((conv - 0.12) * 1.45 * pwatNorm, 0, 0.85);
+        r = Math.round(r * (1 - ar) + 125 * ar);
+        g = Math.round(g * (1 - ar) + 245 * ar);
+        bl = Math.round(bl * (1 - ar) + 255 * ar);
+        alpha = Math.max(alpha, 0.35 + ar * 0.45);
+      }
+
+      // Overlay 24h Cumulative Heavy Rainfall Accumulation in vibrant violet -> warm amber-gold!
+      if (rain24 > 0.10) {
+        const rf = clamp((rain24 - 0.10) / 0.72, 0, 1);
+        const rr = rf < 0.55 ? 192 : 251;
+        const rg = rf < 0.55 ? 92 : 191;
+        const rb = rf < 0.55 ? 246 : 36;
+        const mix = clamp(rf * 0.92, 0.25, 0.92);
+        r = Math.round(r * (1 - mix) + rr * mix);
+        g = Math.round(g * (1 - mix) + rg * mix);
+        bl = Math.round(bl * (1 - mix) + rb * mix);
+        alpha = Math.max(alpha, 0.42 + rf * 0.44);
+      }
+
+      dst[b + 0] = r;
+      dst[b + 1] = g;
+      dst[b + 2] = bl;
+      dst[b + 3] = Math.round(alpha * 255);
+    }
+
+    this.moistureCtx.putImageData(this.moistureImgData, 0, 0);
+  }
+
+  private drawTropicalSpiralGlyph(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    cy: number,
+    dpr: number,
+    nhSpin: boolean,
+    stageLabel: string
+  ): void {
+    const spin = nhSpin ? -1 : 1;
+    const r = 4.6 * dpr;
+
+    ctx.save();
+    ctx.strokeStyle = 'rgba(244, 114, 182, 0.95)';
+    ctx.lineWidth = 1.65 * dpr;
+    ctx.lineCap = 'round';
+
+    // Calm eye ring
+    ctx.beginPath();
+    ctx.arc(cx, cy, r * 0.62, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Two sweeping hurricane spiral arms
+    for (let arm = 0; arm < 2; arm++) {
+      const baseAng = arm * Math.PI + 0.4;
+      ctx.beginPath();
+      for (let k = 0; k <= 8; k++) {
+        const t = k / 8;
+        const ang = baseAng + spin * t * 1.65;
+        const rad = r * (0.62 + t * 1.45);
+        const px = cx + Math.cos(ang) * rad;
+        const py = cy + Math.sin(ang) * rad;
+        if (k === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    }
+
+    // Compact category badge (e.g. 'C3' or 'TS' or 'TD')
+    const catMatch = stageLabel.match(/Cat\s*(\d)/i);
+    const shortTag = catMatch
+      ? `C${catMatch[1]}`
+      : stageLabel.includes('Storm')
+        ? 'TS'
+        : 'TD';
+    ctx.font = `800 ${Math.round(7.4 * dpr)}px JetBrains Mono, monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = '#f472b6';
+    ctx.fillText(shortTag, cx, cy + r * 1.65);
+    ctx.restore();
+  }
+
   private drawFrontPolyline(
     ctx: CanvasRenderingContext2D,
     pts: Array<{ lat: number; lon: number }>,
@@ -376,7 +497,7 @@ export class BalticChartView {
     ctx.clearRect(0, 0, w, h);
     ctx.drawImage(this.baseMapCanvas, 0, 0, w, h);
 
-    // Draw selected planetary layer: Radar (Clouds/Rain/Fog), SST + Upwelling Fog, or 64x32 Swell Grid!
+    // Draw selected planetary layer: Radar (Clouds/Rain/Fog), SST + Upwelling Fog, PWAT + 24h Rain, or 64x32 Swell Grid!
     ctx.save();
     ctx.imageSmoothingEnabled = true;
     if (this.activeLayer === 'radar') {
@@ -385,6 +506,9 @@ export class BalticChartView {
     } else if (this.activeLayer === 'sst') {
       this.refreshSstOverlay();
       ctx.drawImage(this.wxCanvas, 0, 0, w, h);
+    } else if (this.activeLayer === 'pwat') {
+      this.refreshMoistureOverlay();
+      ctx.drawImage(this.moistureCanvas, 0, 0, w, h);
     } else {
       this.refreshSwellOverlay();
       ctx.drawImage(this.swellCanvas, 0, 0, w, h);
@@ -450,19 +574,33 @@ export class BalticChartView {
       ctx.stroke();
     }
 
-    // Meteorological Cold/Warm/Occluded Fronts & Pressure Centers
-    if (this.sim.config.localizedWeather && this.activeLayer === 'radar') {
+    // Meteorological Cold/Warm/Occluded Fronts, Tropical Cyclone Spirals, Discrete Convective Cells & Pressure Centers
+    if (this.sim.config.localizedWeather && (this.activeLayer === 'radar' || this.activeLayer === 'pwat')) {
       for (const c of this.sim.pressure.centers) {
-        if (c.type === 'L') {
+        const uv = dirToEquirectUV(c.dir);
+        const cx = uv.u * w;
+        const cy = uv.v * h;
+
+        if (c.kind === 'tropical') {
+          // Warm-core Hurricane / Typhoon spiral glyph + eyewall halo (NO cold/warm fronts!)
+          ctx.strokeStyle = 'rgba(244, 114, 182, 0.36)';
+          ctx.lineWidth = 1.0 * dpr;
+          ctx.setLineDash([2.5 * dpr, 2.5 * dpr]);
+          ctx.beginPath();
+          ctx.arc(cx, cy, 11 * dpr, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          this.drawTropicalSpiralGlyph(ctx, cx, cy, dpr, c.lat >= 0, c.stageLabel);
+          continue;
+        }
+
+        if (c.type === 'L' && this.activeLayer === 'radar') {
           const fronts = this.sim.pressure.getFrontPolylines(c);
           this.drawFrontPolyline(ctx, fronts.occluded, w, h, dpr, 'occluded');
           this.drawFrontPolyline(ctx, fronts.cold, w, h, dpr, 'cold');
           this.drawFrontPolyline(ctx, fronts.warm, w, h, dpr, 'warm');
         }
 
-        const uv = dirToEquirectUV(c.dir);
-        const cx = uv.u * w;
-        const cy = uv.v * h;
         const isLow = c.type === 'L';
         ctx.strokeStyle = isLow ? 'rgba(248, 113, 113, 0.36)' : 'rgba(56, 189, 248, 0.30)';
         ctx.lineWidth = 1.0 * dpr;
@@ -479,6 +617,26 @@ export class BalticChartView {
         ctx.fillText(c.type, cx, cy);
       }
       ctx.textBaseline = 'alphabetic';
+
+      // Active Discrete 35-65 min Convective Thunderstorm Cells on Radar Map
+      if (this.activeLayer === 'radar') {
+        for (const cell of this.sim.convectiveCells.cells) {
+          if (cell.liveIntensity < 0.14) continue;
+          const uv = dirToEquirectUV(cell.dir);
+          const x = uv.u * w;
+          const y = uv.v * h;
+          const isMature = cell.stage === 'mature';
+          const rDot = (isMature ? 2.6 : 1.8) * dpr * (0.7 + 0.4 * cell.liveIntensity);
+          ctx.fillStyle = isMature
+            ? `rgba(251, 146, 60, ${(0.55 + 0.4 * cell.liveIntensity).toFixed(2)})`
+            : cell.stage === 'developing'
+              ? `rgba(125, 211, 252, ${(0.45 + 0.35 * cell.liveIntensity).toFixed(2)})`
+              : `rgba(196, 181, 253, ${(0.32 + 0.25 * cell.liveIntensity).toFixed(2)})`;
+          ctx.beginPath();
+          ctx.arc(x, y, rDot, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
 
       // Live Thunderstorm Lightning Strike Flashes on Radar Map!
       for (const bolt of this.sim.lightning.activeBolts) {

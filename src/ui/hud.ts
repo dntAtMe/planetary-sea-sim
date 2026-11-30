@@ -14,6 +14,18 @@ function degToCompass(deg: number): string {
   return COMPASS_POINTS[idx];
 }
 
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+function formatDayOfYear(dayOfYear: number): string {
+  let d = (((Math.round(dayOfYear) - 1) % 365) + 365) % 365 + 1;
+  for (let m = 0; m < 12; m++) {
+    if (d <= MONTH_DAYS[m]) return `${MONTH_NAMES[m]} ${d}`;
+    d -= MONTH_DAYS[m];
+  }
+  return `Dec 31`;
+}
+
 function formatTime24(hours: number): string {
   const h = Math.floor(((hours % 24) + 24) % 24);
   const m = Math.floor((hours - Math.floor(hours)) * 60);
@@ -210,6 +222,10 @@ export class NauticalHud {
                     <span>Thermal</span>
                     <span class="control-val" id="val-thermal">Mild Maritime</span>
                   </div>
+                  <div class="control-label-line">
+                    <span>Moisture</span>
+                    <span class="control-val" id="val-pwat">28mm · 0mm/24h</span>
+                  </div>
                 </div>
               </div>
               <div class="control-row">
@@ -228,8 +244,9 @@ export class NauticalHud {
               </div>
               <div class="btn-group">
                 <button class="chip-btn" id="btn-jump-storm" title="Teleport directly into the nearest active Cold Front Storm on the globe">⚡ Storm</button>
+                <button class="chip-btn" id="btn-jump-hurricane" title="Teleport directly into an active warm-core Tropical Cyclone / Hurricane Eyewall!">🌀 Hurricane</button>
                 <button class="chip-btn" id="btn-jump-calm" title="Teleport directly into the nearest sunny Calm High-Pressure zone on the globe">☀ Calm</button>
-                <button class="chip-btn" id="btn-jump-fog" title="Teleport directly into an active Baltic cold-upwelling Marine Advection Sea-Fog Bank!">🌫 Sea Fog</button>
+                <button class="chip-btn" id="btn-jump-fog" title="Teleport directly into an active cold-upwelling Marine Advection Sea-Fog Bank!">🌫 Fog</button>
               </div>
               <div class="control-row">
                 <div class="control-label-line">
@@ -294,8 +311,9 @@ export class NauticalHud {
         <div class="chart-header">
           <span>Globe</span>
           <div style="display:flex;gap:3px;">
-            <button class="icon-btn map-layer-btn active" data-layer="radar" title="Clouds, Rain Radar & Cold/Warm Fronts">Radar</button>
-            <button class="icon-btn map-layer-btn" data-layer="sst" title="Sea Surface Temperature (SST) & Cold Upwelling Fog">SST</button>
+            <button class="icon-btn map-layer-btn active" data-layer="radar" title="Clouds, Rain Radar, Hurricanes, Convective Cells & Fronts">Radar</button>
+            <button class="icon-btn map-layer-btn" data-layer="sst" title="Sea Surface Temperature (SST), Ocean Currents & Sea-Fog">SST</button>
+            <button class="icon-btn map-layer-btn" data-layer="pwat" title="Advected Atmospheric Water Vapor (PWAT), Atmospheric Rivers & 24h Rainfall">PWAT</button>
             <button class="icon-btn map-layer-btn" data-layer="swell" title="64x32 Propagating Basin Groundswell Energy">Swell</button>
             <button class="icon-btn" id="btn-expand-chart">Expand</button>
           </div>
@@ -305,7 +323,7 @@ export class NauticalHud {
         </div>
         <div class="chart-footer">
           <span id="chart-loc-label">Gdańsk & Hel (Baltic)</span>
-          <span style="color: var(--accent-warm);">◐ Terminator</span>
+          <span id="chart-storm-counts" style="color: var(--accent-warm);">3L · 1🌀 · 9⚡</span>
         </div>
       </div>
 
@@ -339,8 +357,8 @@ export class NauticalHud {
 
     const ids = [
       'tele-coords', 'tele-alt', 'tele-time', 'tele-wind', 'tele-waves', 'tele-fetch', 'tele-current', 'tele-temp',
-      'val-time', 'val-wx-regime', 'val-wind-spd', 'val-beaufort', 'val-wind-dir', 'val-lee', 'val-thermal', 'val-clouds', 'val-haze',
-      'chart-loc-label', 'h-stw', 'h-sog', 'h-heel', 'h-pitch',
+      'val-time', 'val-wx-regime', 'val-wind-spd', 'val-beaufort', 'val-wind-dir', 'val-lee', 'val-thermal', 'val-pwat', 'val-clouds', 'val-haze',
+      'chart-loc-label', 'chart-storm-counts', 'h-stw', 'h-sog', 'h-heel', 'h-pitch',
       'probe-card', 'probe-list', 'tool-hint',
       'controls-wrapper', 'controls-body', 'controls-collapse-label', 'chart-panel', 'buoy-card',
       'sw-localized-wx', 'sw-dynamic-wx', 'sw-audio', 'sw-hull', 'sw-buoy', 'sw-wind-streams', 'sw-current-grid', 'btn-sails-toggle',
@@ -377,7 +395,7 @@ export class NauticalHud {
     this.inputs.time.addEventListener('pointerdown', () => { this.timeSliderActive = true; });
     window.addEventListener('pointerup', () => { this.timeSliderActive = false; });
     this.inputs.time.addEventListener('input', () => {
-      this.sim.config.timeHours = parseFloat(this.inputs.time.value);
+      this.sim.setTimeHours(parseFloat(this.inputs.time.value));
     });
 
     this.root.querySelectorAll('.speed-btn').forEach((btn) => {
@@ -391,21 +409,8 @@ export class NauticalHud {
 
     this.root.querySelectorAll('.season-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.sim.config.dayOfYear = parseInt((btn as HTMLElement).dataset.day || '172', 10);
-        this.sim.pressure.forceRefresh(
-          this.sim.getAtmosphere().sunDir,
-          this.sim.simTimeSec,
-          this.sim.config.cloudCover,
-          this.sim.config.localizedWeather,
-          this.sim.config.dayOfYear
-        );
-        this.sim.temperature.forceRefresh(
-          this.sim.simTimeSec,
-          this.sim.config.dayOfYear,
-          this.sim.getAtmosphere().sunDir,
-          this.sim.pressure,
-          this.sim.config.localizedWeather
-        );
+        const day = parseInt((btn as HTMLElement).dataset.day || '172', 10);
+        this.sim.setDayOfYear(day);
         this.root.querySelectorAll('.season-btn').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
       });
@@ -489,6 +494,18 @@ export class NauticalHud {
       }
       this.syncControlsFromSim();
       this.els['chart-loc-label'].textContent = 'Active Cyclone Cold Front';
+    });
+
+    this.root.querySelector('#btn-jump-hurricane')?.addEventListener('click', () => {
+      this.sim.config.localizedWeather = true;
+      this.sim.jumpToHurricane();
+      this.sceneMgr.syncAfterTeleport();
+      if (this.sceneMgr.cameraMode === 'planet') {
+        this.sceneMgr.setCameraMode('orbit');
+        this.syncCameraChips();
+      }
+      this.syncControlsFromSim();
+      this.els['chart-loc-label'].textContent = 'Warm-Core Hurricane Eyewall';
     });
 
     this.root.querySelector('#btn-jump-calm')?.addEventListener('click', () => {
@@ -670,9 +687,10 @@ export class NauticalHud {
     const altStr = camAlt >= 1000 ? `${(camAlt / 1000).toFixed(2)} km` : `${camAlt.toFixed(0)} m`;
     this.els['tele-alt'].textContent = `${altStr} · ${classifyAltitudeZone(camAlt)}`;
 
+    const dateStr = formatDayOfYear(atmo.dayOfYear);
     const timeStr = formatTime24(atmo.timeHours);
     const sunSign = atmo.sunAltitudeDeg >= 0 ? '+' : '';
-    this.els['tele-time'].textContent = `${timeStr} · ${sunSign}${atmo.sunAltitudeDeg.toFixed(0)}°`;
+    this.els['tele-time'].textContent = `${dateStr} · ${timeStr} (${sunSign}${atmo.sunAltitudeDeg.toFixed(0)}°)`;
 
     const windComp = degToCompass(wind.fromDeg);
     this.els['tele-wind'].textContent = `${wind.speedKnots.toFixed(1)} kt · ${String(Math.round(wind.fromDeg)).padStart(3, '0')}° ${windComp}`;
@@ -684,7 +702,9 @@ export class NauticalHud {
     const curKts = Math.hypot(cur.vx, cur.vz) * 1.943844;
     const localWx = this.sim.sampleLocalWeatherAtDir(this.sim.focusDir);
     const localTh = this.sim.sampleThermalAtDir(this.sim.focusDir);
+    const localMoist = this.sim.sampleMoistureAtDir(this.sim.focusDir);
     const propSwell = this.sim.sampleSwellAtDir(this.sim.focusDir);
+    const counts = this.sim.pressure.getActiveStormCounts();
     this.els['tele-current'].textContent = `${curKts.toFixed(2)} kt · ${Math.round(localWx.pressureHpa)} hPa`;
     const phaseTag =
       localWx.precipPhase === 'snow'
@@ -720,6 +740,8 @@ export class NauticalHud {
       .replace('Thermal Inversion', 'Inversion')
       .replace('Cold Upwelling', 'Upwelling');
     this.els['val-thermal'].textContent = `${shortThermal} (${dSign}${localTh.airSeaDeltaC.toFixed(1)}°)`;
+    this.els['val-pwat'].textContent = `${Math.round(localMoist.pwatMm)}mm · ${localMoist.rainAccumMm.toFixed(0)}mm/24h`;
+    this.els['chart-storm-counts'].textContent = `${counts.extratropical}L · ${counts.tropical}🌀 · ${counts.cells}⚡`;
     this.els['val-clouds'].textContent = `${Math.round(localWx.cloudCoverage * 100)}% local`;
     this.els['val-haze'].textContent = `${Math.round(this.sim.config.haze * 100)}%`;
     this.compassArrowEl.style.transform = `rotate(${wind.fromDeg.toFixed(1)}deg)`;
