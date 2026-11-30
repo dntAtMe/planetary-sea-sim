@@ -33,6 +33,25 @@ export function decodeEarthLandMask(): Uint8Array {
     ptr += run;
     bit ^= 1;
   }
+
+  // Repair antimeridian (+/-180 deg) scanline even-odd parity inversions (e.g. Wrangel Island ~71.3N & Chukotka ~65.3-68.9N)
+  // where a polygon wrapping across +-180 deg flipped land/ocean across an entire latitude row.
+  const W = EARTH_MASK_W;
+  const H = EARTH_MASK_H;
+  for (let iy = 1; iy < H; iy++) {
+    const rowOff = iy * W;
+    const prevOff = (iy - 1) * W;
+    let diff = 0;
+    for (let ix = 0; ix < W; ix++) {
+      if (out[rowOff + ix] !== out[prevOff + ix]) diff++;
+    }
+    if (diff > W * 0.5) {
+      for (let ix = 0; ix < W; ix++) {
+        out[rowOff + ix] ^= 1;
+      }
+    }
+  }
+
   return out;
 }
 

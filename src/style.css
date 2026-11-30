@@ -468,40 +468,149 @@ input[type='range']::-webkit-slider-thumb {
   border-top: 1px solid var(--border-subtle);
 }
 
-/* Buoy / Test Hull Telemetry Mini Card (stacked neatly above Baltic chart) */
+/* Sailing Instruments & Trim Console (stacked neatly above Globe chart) */
 .buoy-card {
   position: fixed;
-  bottom: 316px;
+  bottom: 222px;
   left: 14px;
-  padding: 9px 12px;
+  padding: 9px 11px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  width: 250px;
+  gap: 7px;
+  width: 274px;
   transition: bottom 0.2s ease;
+  z-index: 30;
 }
 
 .buoy-card.shifted {
-  bottom: 508px;
+  bottom: 308px;
+}
+
+.sail-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
 }
 
 .buoy-title {
   font-size: 10px;
   font-weight: 700;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--accent-warm);
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+}
+
+.sail-advice-pill {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(52, 211, 153, 0.16);
+  border: 1px solid rgba(52, 211, 153, 0.35);
+  color: var(--accent-emerald);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 146px;
+}
+.sail-advice-pill.warn {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.42);
+  color: var(--accent-warm);
+}
+.sail-advice-pill.danger {
+  background: rgba(248, 113, 113, 0.2);
+  border-color: rgba(248, 113, 113, 0.5);
+  color: var(--accent-danger);
+}
+.sail-advice-pill.surf {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.5);
+  color: var(--accent);
+}
+
+.sail-class-row {
+  display: flex;
+  gap: 4px;
+}
+
+.sail-mini-btn {
+  flex: 1 1 auto;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  border-radius: 6px;
+  padding: 3px 5px;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: center;
+  transition: all 0.13s ease;
+  white-space: nowrap;
+}
+.sail-mini-btn:hover {
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--text-primary);
+  border-color: var(--border-bright);
+}
+.sail-mini-btn.active {
+  background: rgba(56, 189, 248, 0.26);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+.sail-mini-btn.warm.active {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: var(--accent-warm);
+  color: #ffffff;
+}
+.sail-mini-btn.emerald.active {
+  background: rgba(52, 211, 153, 0.22);
+  border-color: var(--accent-emerald);
+  color: #ffffff;
+}
+
+.sail-inst-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.sail-rose-wrap {
+  width: 74px;
+  height: 74px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: radial-gradient(circle at center, rgba(14, 34, 54, 0.78), rgba(5, 12, 21, 0.94));
+  border: 1.5px solid var(--border-bright);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sail-rose-svg {
+  width: 72px;
+  height: 72px;
+  display: block;
 }
 
 .buoy-metrics {
+  flex: 1;
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 4px 10px;
+  gap: 3px 8px;
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 10px;
+}
+
+.buoy-metrics > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
 }
 
 .buoy-metrics span {
@@ -511,6 +620,62 @@ input[type='range']::-webkit-slider-thumb {
 .buoy-metrics strong {
   color: var(--text-primary);
   font-weight: 600;
+}
+
+.sail-trim-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(140, 195, 230, 0.14);
+}
+
+.sail-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+}
+
+.sail-slider-label {
+  width: 36px;
+  color: var(--text-secondary);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.sail-slider-row input[type='range'] {
+  flex: 1;
+  height: 4px;
+}
+.sail-slider-row input[type='range']::-webkit-slider-thumb {
+  width: 11px;
+  height: 11px;
+}
+
+.sail-slider-val {
+  width: 48px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.sail-btn-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sail-row-tag {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  font-weight: 700;
+  width: 32px;
+  flex-shrink: 0;
 }
 
 /* Spectrum Mini Canvas */

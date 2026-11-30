@@ -10,7 +10,8 @@ import { AtmosphereEngine } from './atmosphereEngine';
 import { WindEngine } from './windEngine';
 import { OceanWaveEngine } from './oceanWaveEngine';
 import { BuoyPhysics } from './buoyPhysics';
-import { TestHullPhysics, TestHullState } from './testHullPhysics';
+import { YachtPhysicsEngine, YachtState } from './sailing/yachtPhysics';
+import { BoatClassId, BoatSpec } from './sailing/boatSpecs';
 import { DriftBuoySystem } from './driftBuoySystem';
 import {
   AtmosphereState,
@@ -61,7 +62,9 @@ export class SeaSimulation {
   public readonly seaLevel: SeaLevelEngine;
   public readonly ocean: OceanWaveEngine;
   public readonly buoy: BuoyPhysics;
-  public readonly testHull: TestHullPhysics;
+  public readonly yacht: YachtPhysicsEngine;
+  /** Alias to `yacht` for backward compatibility with ocean wake/foam & chart callers */
+  public readonly testHull: YachtPhysicsEngine;
   public readonly drifters: DriftBuoySystem;
 
   public readonly probes: WaterProbePin[] = [];
@@ -108,7 +111,8 @@ export class SeaSimulation {
     this.seaLevel = new SeaLevelEngine();
     this.ocean = new OceanWaveEngine(this.geography, this.wind, this.swellGrid);
     this.buoy = new BuoyPhysics(this.geography, this.ocean, this.wind);
-    this.testHull = new TestHullPhysics(this.geography, this.ocean, this.wind);
+    this.yacht = new YachtPhysicsEngine(this.geography, this.ocean, this.wind, 'light-racer');
+    this.testHull = this.yacht;
     this.drifters = new DriftBuoySystem(this.geography, this.ocean, this.wind);
 
     const start = BALTIC_PRESETS[0];
@@ -518,12 +522,14 @@ export class SeaSimulation {
     );
 
     // Sub-step 6-DOF rigid bodies safely (<= 0.04s per substep) so vessels accelerate smoothly up to 12x with ZERO NaNs!
+    const yachtBaro = this.pressure.samplePressureHpa(this.yacht.state.dir, this.atmosphere.state.sunDir);
+    const yachtAirC = this.sampleThermalAtDir(this.yacht.state.dir).airTempC;
     const bodyTotalDt = realDt * Math.min(scale, 12);
     const subSteps = Math.max(1, Math.min(8, Math.ceil(bodyTotalDt / 0.04)));
     const subDt = bodyTotalDt / subSteps;
     for (let s = 0; s < subSteps; s++) {
       this.buoy.step(subDt, this.simTimeSec);
-      this.testHull.step(subDt, this.simTimeSec);
+      this.yacht.step(subDt, this.simTimeSec, yachtBaro, yachtAirC);
       this.drifters.step(subDt, this.simTimeSec);
     }
   }
@@ -585,8 +591,20 @@ export class SeaSimulation {
     return this.buoy.state;
   }
 
-  public getTestHullState(): TestHullState {
-    return this.testHull.state;
+  public getTestHullState(): YachtState {
+    return this.yacht.state;
+  }
+
+  public getYachtState(): YachtState {
+    return this.yacht.state;
+  }
+
+  public getBoatSpec(): BoatSpec {
+    return this.yacht.spec;
+  }
+
+  public setBoatClass(id: BoatClassId): void {
+    this.yacht.setBoatClass(id);
   }
 
   public sampleGeographyAtDir(dir: Vec3): GeographySample {

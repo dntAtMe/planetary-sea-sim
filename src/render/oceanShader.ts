@@ -513,7 +513,7 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     vec2 g3 = invRot3 * (s3.xy * 2.0 - 1.0);
 
     float nearW = (1.0 / (1.0 + dist * 0.009)) * (1.0 - orbitBlend);
-    float midW  = (1.0 / (1.0 + dist * 0.0016)) * (1.0 - orbitBlend * 0.92);
+    float midW  = (1.0 / (1.0 + dist * 0.0016)) * (1.0 - orbitBlend);
     float windNormGain = smoothstep(0.4, 3.0, localWindMs)
                        * (0.24 + 0.54 * windFactor)
                        * (0.68 + 0.50 * gustPatch)

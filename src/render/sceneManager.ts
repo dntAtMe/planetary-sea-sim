@@ -12,7 +12,7 @@ import { clamp } from '../sim/noise';
 import { PLANET_RADIUS, getTangentFrame, normalize3 } from '../sim/planetMath';
 import { Vec3 } from '../sim/types';
 
-export type CameraMode = 'orbit' | 'hull' | 'fly' | 'clouds' | 'stratosphere' | 'planet';
+export type CameraMode = 'orbit' | 'hull' | 'helm' | 'fly' | 'clouds' | 'stratosphere' | 'planet';
 export type InteractionTool = 'look' | 'splash' | 'drifter' | 'probe';
 
 export class SceneManager {
@@ -62,6 +62,14 @@ export class SceneManager {
   public pitchRad = 0.20;
   public orbitDistance = 42.0;
   public targetOrbitDistance = 42.0;
+
+  // Smart Sailboat Chase & 1st-Person Cockpit Helm camera state
+  public hullOrbitRelYawRad = 0.54; // 3/4 stern-quarter angle relative to yacht heading
+  public helmLookYawRad = 0.0;      // Free-look yaw inside cockpit (0 = straight over bow)
+  public helmLookPitchRad = 0.04;   // Slight upward bias to view sails & horizon
+  private helmFovDeg = 64.0;
+  private smoothedHullHeadingRad = (325 * Math.PI) / 180;
+  private hullHeadingInit = false;
 
   // True 3D Spherical Free-Flight state (pole-free parallel transport + 3D look-vector movement!)
   private flyPos = new THREE.Vector3(0, 0, PLANET_RADIUS + 90);
@@ -275,6 +283,12 @@ export class SceneManager {
       if (this.cameraMode === 'planet') {
         this.planetOrbitLon -= dx * 0.0052;
         this.planetOrbitLat = clamp(this.planetOrbitLat + dy * 0.0052, -1.48, 1.48);
+      } else if (this.cameraMode === 'helm') {
+        this.helmLookYawRad = clamp(this.helmLookYawRad - dx * 0.0046, -2.55, 2.55);
+        this.helmLookPitchRad = clamp(this.helmLookPitchRad - dy * 0.0042, -0.58, 1.28);
+      } else if (this.cameraMode === 'hull') {
+        this.hullOrbitRelYawRad += dx * 0.0048;
+        this.pitchRad = clamp(this.pitchRad + dy * 0.0042, 0.04, 1.38);
       } else if (this.cameraMode === 'fly' || this.cameraMode === 'clouds' || this.cameraMode === 'stratosphere') {
         // Pole-free 3D free-flight look: yaw around local planet up, pitch around local camera right!
         const localUp = this.flyPos.clone().normalize();
@@ -317,6 +331,10 @@ export class SceneManager {
         const factor = Math.exp(e.deltaY * 0.0012);
         if (this.cameraMode === 'planet') {
           this.targetPlanetOrbitDist = clamp(this.targetPlanetOrbitDist * factor, PLANET_RADIUS + 420, 15500);
+        } else if (this.cameraMode === 'helm') {
+          this.helmFovDeg = clamp(this.helmFovDeg * Math.exp(e.deltaY * 0.0005), 44, 78);
+        } else if (this.cameraMode === 'hull') {
+          this.targetOrbitDistance = clamp(this.targetOrbitDistance * factor, 7.5, 160.0);
         } else if (this.cameraMode === 'fly' || this.cameraMode === 'clouds' || this.cameraMode === 'stratosphere') {
           // Scroll smoothly adjusts cruise throttle in Free Flight (0.25x wave-skim -> 6x orbital jet!)
           this.flySpeedMult = clamp(this.flySpeedMult * Math.exp(-e.deltaY * 0.001), 0.25, 6.0);
@@ -330,6 +348,19 @@ export class SceneManager {
     window.addEventListener('keydown', (e) => {
       if (e.target instanceof HTMLInputElement) return;
       this.keys.add(e.code);
+
+      // Instant sailing hotkeys (reefing, jib furl, auto-trim, helm/chase camera toggle)
+      const yc = this.sim.yacht.controls;
+      if (e.code === 'Digit1') { yc.mainReef = 0; }
+      else if (e.code === 'Digit2') { yc.mainReef = 1; }
+      else if (e.code === 'Digit3') { yc.mainReef = 2; }
+      else if (e.code === 'Digit4') { yc.mainReef = 3; }
+      else if (e.code === 'KeyJ') { yc.jibFurled = !yc.jibFurled; }
+      else if (e.code === 'KeyT') { yc.autoTrim = !yc.autoTrim; }
+      else if (e.code === 'KeyV') {
+        this.setCameraMode(this.cameraMode === 'helm' ? 'hull' : 'helm');
+      }
+
       if (e.code === 'Space') {
         e.preventDefault();
         const f = getTangentFrame(this.sim.focusDir);
@@ -385,8 +416,16 @@ export class SceneManager {
       this.targetOrbitDistance = 42;
       this.pitchRad = 0.20;
     } else if (mode === 'hull') {
-      this.targetOrbitDistance = 26;
-      this.pitchRad = 0.22;
+      const loa = this.sim.getBoatSpec().loaM;
+      this.targetOrbitDistance = clamp(loa * 2.15, 16, 26);
+      this.pitchRad = 0.21;
+      this.hullOrbitRelYawRad = 0.56;
+      this.smoothedHullHeadingRad = this.sim.getYachtState().headingRad;
+      this.hullHeadingInit = true;
+    } else if (mode === 'helm') {
+      this.helmLookYawRad = 0.0;
+      this.helmLookPitchRad = 0.05;
+      this.helmFovDeg = 64.0;
     } else if (mode === 'fly') {
       // Seamless handoff from exact current camera position & orientation (ZERO snap!)
       this.flyPos.copy(this.camera.position);
@@ -433,10 +472,37 @@ export class SceneManager {
       this.cloudSpinRad = (this.cloudSpinRad + cloudAngVel * safeDt) % (Math.PI * 2);
     }
 
+    const isSailingCam = this.cameraMode === 'hull' || this.cameraMode === 'helm';
+    const yc = this.sim.yacht.controls;
+
     let rudder = 0;
-    if (this.keys.has('KeyQ')) rudder -= 1;
-    if (this.keys.has('KeyE')) rudder += 1;
-    this.sim.testHull.state.rudderInput = rudder;
+    if (this.keys.has('KeyQ') || (isSailingCam && (this.keys.has('KeyA') || this.keys.has('ArrowLeft')))) rudder -= 1;
+    if (this.keys.has('KeyE') || (isSailingCam && (this.keys.has('KeyD') || this.keys.has('ArrowRight')))) rudder += 1;
+    if (rudder !== 0 && yc.autopilot !== 'off') {
+      yc.autopilot = 'off';
+    }
+    yc.rudderInput = rudder;
+
+    // Manual Sail Sheet Trim hotkeys (W/S mainsheet in sailing cams; [ / ] jib sheet anytime)
+    const sheetRate = 0.58 * safeDt;
+    if (isSailingCam) {
+      if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) {
+        yc.autoTrim = false;
+        yc.mainSheet = clamp(yc.mainSheet - sheetRate, 0, 1);
+      }
+      if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) {
+        yc.autoTrim = false;
+        yc.mainSheet = clamp(yc.mainSheet + sheetRate, 0, 1);
+      }
+    }
+    if (this.keys.has('BracketLeft')) {
+      yc.autoTrim = false;
+      yc.jibSheet = clamp(yc.jibSheet - sheetRate, 0, 1);
+    }
+    if (this.keys.has('BracketRight')) {
+      yc.autoTrim = false;
+      yc.jibSheet = clamp(yc.jibSheet + sheetRate, 0, 1);
+    }
 
     const isFlyMode =
       this.cameraMode === 'fly' || this.cameraMode === 'clouds' || this.cameraMode === 'stratosphere';
@@ -507,7 +573,7 @@ export class SceneManager {
           else if (this.cameraMode === 'planet') this.targetPlanetOrbitDist = clamp(this.targetPlanetOrbitDist / (1 + 1.1 * safeDt), PLANET_RADIUS + 420, 15500);
         }
 
-        if (this.cameraMode !== 'planet') {
+        if (this.cameraMode !== 'planet' && this.cameraMode !== 'hull' && this.cameraMode !== 'helm') {
           const baseDir = this.sim.focusDir;
           const frame = getTangentFrame(baseDir);
           const sh = Math.sin(this.yawRad);
@@ -548,14 +614,63 @@ export class SceneManager {
         this.camera.up.set(0, 1, 0);
         this.camera.lookAt(0, 0, 0);
         this.sim.setFocusDir(u);
+      } else if (this.cameraMode === 'helm') {
+        // 1st-Person Cockpit Helm Camera with horizon-damped human head stabilization + free look!
+        const h = this.sim.getYachtState();
+        this.sim.setFocusDir(h.dir);
+        const u = h.dir;
+        const frame = getTangentFrame(u);
+
+        // Exact boat world transform (matches overlays.ts) so cockpit eye has zero 1-frame lag
+        const basisM = new THREE.Matrix4().makeBasis(
+          new THREE.Vector3(frame.east.x, frame.east.y, frame.east.z),
+          new THREE.Vector3(frame.up.x, frame.up.y, frame.up.z),
+          new THREE.Vector3(frame.south.x, frame.south.y, frame.south.z)
+        );
+        const qBasis = new THREE.Quaternion().setFromRotationMatrix(basisM);
+        const qBoatLocal = new THREE.Quaternion().setFromEuler(
+          new THREE.Euler(h.pitch, -h.headingRad, -h.roll, 'YXZ')
+        );
+        const qBoatWorld = qBasis.clone().multiply(qBoatLocal);
+
+        const rHull = PLANET_RADIUS + h.alt;
+        const boatPos = new THREE.Vector3(u.x * rHull, u.y * rHull, u.z * rHull);
+        const eyeLocal = this.overlays.sailboatVisual.getHelmEyeLocal().clone();
+        const eyeWorld = eyeLocal.applyQuaternion(qBoatWorld).add(boatPos);
+
+        // Horizon-stabilized cockpit orientation: feel ~36% of boat heel & ~38% of pitch while eyes stay level with horizon
+        const qHeadStab = new THREE.Quaternion().setFromEuler(
+          new THREE.Euler(h.pitch * 0.38, -h.headingRad, -h.roll * 0.36, 'YXZ')
+        );
+        const qFreeLook = new THREE.Quaternion().setFromEuler(
+          new THREE.Euler(this.helmLookPitchRad, this.helmLookYawRad, 0, 'YXZ')
+        );
+        const qCam = qBasis.multiply(qHeadStab).multiply(qFreeLook);
+
+        this.camera.position.copy(eyeWorld);
+        this.camera.quaternion.copy(qCam);
+        this.yawRad = h.headingRad - this.helmLookYawRad;
       } else {
         let anchorDir = this.sim.focusDir;
         let anchorAlt = 1.2;
+        let effectiveYaw = this.yawRad;
+
         if (this.cameraMode === 'hull') {
-          const h = this.sim.getTestHullState();
+          const h = this.sim.getYachtState();
+          const spec = this.sim.getBoatSpec();
           anchorDir = h.dir;
-          anchorAlt = h.alt + 2.6;
+          anchorAlt = h.alt + spec.freeboardM + 1.45;
           this.sim.setFocusDir(h.dir);
+
+          if (!this.hullHeadingInit) {
+            this.smoothedHullHeadingRad = h.headingRad;
+            this.hullHeadingInit = true;
+          } else {
+            let dh = (h.headingRad - this.smoothedHullHeadingRad + Math.PI * 3) % (Math.PI * 2) - Math.PI;
+            this.smoothedHullHeadingRad += dh * (1 - Math.exp(-safeDt * 2.6));
+          }
+          effectiveYaw = this.smoothedHullHeadingRad + this.hullOrbitRelYawRad;
+          this.yawRad = effectiveYaw;
         }
 
         const u = anchorDir;
@@ -565,8 +680,8 @@ export class SceneManager {
         const ty = u.y * R0;
         const tz = u.z * R0;
 
-        const sh = Math.sin(this.yawRad);
-        const ch = Math.cos(this.yawRad);
+        const sh = Math.sin(effectiveYaw);
+        const ch = Math.cos(effectiveYaw);
         const cp = Math.cos(this.pitchRad);
         const sp = Math.sin(this.pitchRad);
         const fwdX = frame.east.x * sh + frame.north.x * ch;
@@ -579,7 +694,7 @@ export class SceneManager {
         const cz = tz - fwdZ * cp * dist + u.z * sp * dist;
 
         const cLen = Math.hypot(cx, cy, cz);
-        const minR = PLANET_RADIUS + 2.6;
+        const minR = PLANET_RADIUS + Math.max(2.6, this.sim.ocean.seaLevelM + 2.8);
         const scale = cLen < minR ? minR / cLen : 1.0;
 
         this.camera.position.set(cx * scale, cy * scale, cz * scale);
@@ -590,12 +705,15 @@ export class SceneManager {
     }
 
     const camAlt = this.getCameraAltitudeM();
-    const desiredNear = clamp(camAlt * 0.014, 0.35, 55.0);
+    const desiredFov = this.cameraMode === 'helm' ? this.helmFovDeg : 56;
+    const desiredNear = this.cameraMode === 'helm' ? 0.16 : clamp(camAlt * 0.014, 0.35, 55.0);
     const desiredFar = clamp(camAlt * 4.0 + 22000, 22000, 48000);
     if (
+      Math.abs(this.camera.fov - desiredFov) > 0.1 ||
       Math.abs(this.camera.near - desiredNear) / this.camera.near > 0.08 ||
       Math.abs(this.camera.far - desiredFar) / this.camera.far > 0.08
     ) {
+      this.camera.fov = desiredFov;
       this.camera.near = desiredNear;
       this.camera.far = desiredFar;
       this.camera.updateProjectionMatrix();

@@ -3,6 +3,7 @@ import { SeaSimulation } from '../sim/seaSimulation';
 import { PLANET_RADIUS, getTangentFrame, latLonToDir, normalize3 } from '../sim/planetMath';
 import { Vec3 } from '../sim/types';
 import { clamp, mulberry32 } from '../sim/noise';
+import { createSailboatVisual, SailboatVisualSystem } from './sailboatMesh';
 
 export interface OverlayFlags {
   showBuoy: boolean;
@@ -15,6 +16,7 @@ export interface OverlaySystem {
   group: THREE.Group;
   buoyGroup: THREE.Group;
   hullGroup: THREE.Group;
+  sailboatVisual: SailboatVisualSystem;
   update: (sim: SeaSimulation, dt: number, flags: OverlayFlags, camAlt: number) => void;
 }
 
@@ -118,104 +120,6 @@ function buildBuoyMesh(): {
   return { root, vanePivot, beaconMat, beaconLight };
 }
 
-function buildTestHullMesh(): {
-  root: THREE.Group;
-  boomPivot: THREE.Group;
-  sailMesh: THREE.Mesh;
-  rudderMesh: THREE.Mesh;
-} {
-  const root = new THREE.Group();
-  const hullMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.28, metalness: 0.08 });
-  const navyMat = new THREE.MeshStandardMaterial({ color: 0x16325b, roughness: 0.35, metalness: 0.12 });
-  const teakMat = new THREE.MeshStandardMaterial({ color: 0x9b7347, roughness: 0.72, metalness: 0.02 });
-  const mastMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.35, metalness: 0.78 });
-  const sailMat = new THREE.MeshStandardMaterial({
-    color: 0xf8fafc,
-    roughness: 0.62,
-    metalness: 0.02,
-    side: THREE.DoubleSide,
-  });
-
-  const hullShape = new THREE.Shape();
-  hullShape.moveTo(0, -4.6);
-  hullShape.quadraticCurveTo(1.55, -2.0, 1.48, 1.8);
-  hullShape.quadraticCurveTo(1.38, 3.8, 1.02, 4.3);
-  hullShape.lineTo(-1.02, 4.3);
-  hullShape.quadraticCurveTo(-1.38, 3.8, -1.48, 1.8);
-  hullShape.quadraticCurveTo(-1.55, -2.0, 0, -4.6);
-
-  const hullGeo = new THREE.ExtrudeGeometry(hullShape, {
-    depth: 1.15,
-    bevelEnabled: true,
-    bevelThickness: 0.22,
-    bevelSize: 0.16,
-    bevelSegments: 3,
-  });
-  hullGeo.rotateX(Math.PI / 2);
-  hullGeo.translate(0, 0.72, 0);
-  root.add(new THREE.Mesh(hullGeo, hullMat));
-
-  const stripeGeo = new THREE.ExtrudeGeometry(hullShape, { depth: 0.22, bevelEnabled: false });
-  stripeGeo.rotateX(Math.PI / 2);
-  stripeGeo.scale(1.03, 1.0, 1.01);
-  stripeGeo.translate(0, 0.28, 0);
-  root.add(new THREE.Mesh(stripeGeo, navyMat));
-
-  const deckGeo = new THREE.ExtrudeGeometry(hullShape, { depth: 0.08, bevelEnabled: false });
-  deckGeo.rotateX(Math.PI / 2);
-  deckGeo.scale(0.88, 1.0, 0.92);
-  deckGeo.translate(0, 1.03, 0);
-  root.add(new THREE.Mesh(deckGeo, teakMat));
-
-  const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.65, 0.52, 3.1), hullMat);
-  cabin.position.set(0, 1.18, -0.35);
-  root.add(cabin);
-
-  const keelFin = new THREE.Mesh(new THREE.BoxGeometry(0.18, 1.65, 1.45), navyMat);
-  keelFin.position.set(0, -1.15, -0.1);
-  root.add(keelFin);
-
-  const rudderMesh = new THREE.Mesh(new THREE.BoxGeometry(0.10, 1.15, 0.55), navyMat);
-  rudderMesh.position.set(0, -0.82, 3.9);
-  root.add(rudderMesh);
-
-  const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.095, 10.6, 12), mastMat);
-  mast.position.set(0, 6.2, -0.85);
-  root.add(mast);
-
-  const spreader = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.04, 0.06), mastMat);
-  spreader.position.set(0, 6.4, -0.85);
-  root.add(spreader);
-
-  const boomPivot = new THREE.Group();
-  boomPivot.position.set(0, 2.05, -0.80);
-
-  const boom = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 4.1, 8), mastMat);
-  boom.rotation.x = Math.PI / 2;
-  boom.position.set(0, 0, 2.05);
-  boomPivot.add(boom);
-
-  const sailShape = new THREE.Shape();
-  sailShape.moveTo(0, 0.05);
-  sailShape.lineTo(4.0, 0.05);
-  sailShape.quadraticCurveTo(2.3, 4.9, 0.05, 9.1);
-  sailShape.closePath();
-  const sailGeo = new THREE.ShapeGeometry(sailShape, 12);
-  sailGeo.rotateY(-Math.PI / 2);
-  const sailMesh = new THREE.Mesh(sailGeo, sailMat);
-  boomPivot.add(sailMesh);
-  root.add(boomPivot);
-
-  const navLight = new THREE.Mesh(
-    new THREE.SphereGeometry(0.10, 8, 8),
-    new THREE.MeshBasicMaterial({ color: 0xfff3c4 })
-  );
-  navLight.position.set(0, 11.55, -0.85);
-  root.add(navLight);
-
-  return { root, boomPivot, sailMesh, rudderMesh };
-}
-
 function buildProbeTowerMesh(): THREE.Group {
   const g = new THREE.Group();
   const ring = new THREE.Mesh(
@@ -274,8 +178,8 @@ export function createOverlaySystem(sim: SeaSimulation): OverlaySystem {
   const buoy = buildBuoyMesh();
   group.add(buoy.root);
 
-  const testHull = buildTestHullMesh();
-  group.add(testHull.root);
+  const sailboatVisual = createSailboatVisual();
+  group.add(sailboatVisual.group);
 
   // Dropped drifter buoys & curved spherical trails
   const MAX_DRIFTERS = 14;
@@ -475,7 +379,8 @@ export function createOverlaySystem(sim: SeaSimulation): OverlaySystem {
   return {
     group,
     buoyGroup: buoy.root,
-    hullGroup: testHull.root,
+    hullGroup: sailboatVisual.group,
+    sailboatVisual,
     update(simInst, dt, flags, camAlt) {
       const safeDt = Math.min(dt, 0.06);
       const atmo = simInst.getAtmosphere();
@@ -503,20 +408,49 @@ export function createOverlaySystem(sim: SeaSimulation): OverlaySystem {
         buoy.beaconLight.intensity = flashOn ? 8.0 * nightBoost : 0.0;
       }
 
-      // --- 2. 9m Baltic Sailboat Test Hull ---
-      const h = simInst.getTestHullState();
-      testHull.root.visible = flags.showTestHull && h.active && !hideSmallCraft;
-      if (testHull.root.visible) {
+      // --- 2. 6-DOF Sailing Yacht (Light Racer / Heavy Cruiser) with Live Animated Sailcloth ---
+      const h = simInst.getYachtState();
+      const spec = simInst.getBoatSpec();
+      sailboatVisual.group.visible = flags.showTestHull && h.active && !hideSmallCraft;
+      if (sailboatVisual.group.visible) {
         const R = PLANET_RADIUS + h.alt;
-        testHull.root.position.set(h.dir.x * R, h.dir.y * R, h.dir.z * R);
+        sailboatVisual.group.position.set(h.dir.x * R, h.dir.y * R, h.dir.z * R);
         setSphereTangentQuat(_qBasis, h.dir);
         _eulerLocal.set(h.pitch, -h.headingRad, -h.roll, 'YXZ');
         _qLocal.setFromEuler(_eulerLocal);
-        testHull.root.quaternion.copy(_qBasis).multiply(_qLocal);
+        sailboatVisual.group.quaternion.copy(_qBasis).multiply(_qLocal);
 
-        testHull.boomPivot.rotation.y = h.boomAngleRad;
-        testHull.sailMesh.visible = h.sailsUp;
-        testHull.rudderMesh.rotation.y = -h.rudderInput * 0.55;
+        sailboatVisual.update(
+          {
+            boatClass: spec.id,
+            loaM: spec.loaM,
+            beamM: spec.beamM,
+            draftM: spec.draftM,
+            freeboardM: spec.freeboardM,
+            mastHeightM: spec.mastHeightM,
+            boomLengthM: spec.boomLengthM,
+            boomHeightM: spec.boomHeightM,
+            cabinHeightM: spec.cabinHeightM,
+            hullColorHex: spec.hullColorHex,
+            deckColorHex: spec.deckColorHex,
+            sailTintHex: spec.sailTintHex,
+            boomAngleRad: h.boomAngleRad,
+            jibAngleRad: h.jibAngleRad,
+            rudderAngleRad: h.rudderAngleRad,
+            mainReef: h.mainReef,
+            jibFurled: h.jibFurled,
+            mainLuff: h.mainLuff,
+            jibLuff: h.jibLuff,
+            mainStall: h.mainStall,
+            jibStall: h.jibStall,
+            awaDeg: h.awaDeg,
+            awsKnots: h.awsKnots,
+            heelDeg: h.heelDeg,
+            speedThroughWaterKnots: h.speedThroughWaterKnots,
+          },
+          safeDt,
+          simInst.simTimeSec
+        );
       }
 
       // --- 3. Interactive Dropped Drift Buoys & Spherical Trails ---

@@ -1,6 +1,8 @@
 import { SeaSimulation } from '../sim/seaSimulation';
 import { CameraMode, InteractionTool, SceneManager } from '../render/sceneManager';
 import { BALTIC_PRESETS } from '../sim/balticGeography';
+import { BoatClassId, ReefLevel } from '../sim/sailing/boatSpecs';
+import { AutopilotMode } from '../sim/sailing/yachtPhysics';
 import { BalticChartView, GlobeMapLayer } from './balticChart';
 import { SpectrumChartView } from './spectrumChart';
 import { classifyBeaufort } from '../sim/windEngine';
@@ -46,6 +48,8 @@ export class NauticalHud {
   private inputs: Record<string, HTMLInputElement> = {};
   private compassArrowEl!: HTMLElement;
   private timeSliderActive = false;
+  private sailTrimExpanded = true;
+  private sheetSliderActive = false;
 
   constructor(root: HTMLElement, sim: SeaSimulation, sceneMgr: SceneManager) {
     this.root = root;
@@ -156,6 +160,7 @@ export class NauticalHud {
               <div class="btn-group">
                 <button class="chip-btn cam-btn active" data-cam="orbit">Sea Orbit</button>
                 <button class="chip-btn cam-btn" data-cam="hull">Sailboat</button>
+                <button class="chip-btn cam-btn" data-cam="helm" title="1st-person Cockpit Helm camera (horizon-stabilized)">Helm</button>
                 <button class="chip-btn cam-btn" data-cam="fly">Free Fly</button>
                 <button class="chip-btn cam-btn" data-cam="clouds">In Clouds</button>
                 <button class="chip-btn cam-btn" data-cam="stratosphere">Stratosphere</button>
@@ -286,7 +291,7 @@ export class NauticalHud {
                 <span>Sailing Telemetry & Overlays</span>
               </div>
               <div class="toggle-row" id="tog-hull">
-                <span>9m Sailboat Test Hull (Q/E steer)</span>
+                <span>6-DOF Sailing Yacht (A/D steer)</span>
                 <div class="toggle-switch on" id="sw-hull"></div>
               </div>
               <div class="toggle-row" id="tog-buoy">
@@ -331,14 +336,97 @@ export class NauticalHud {
         </div>
       </div>
 
-      <!-- 9m Test Sailboat 6-DOF Card (stacked neatly above map) -->
+      <!-- 6-DOF Sailing Instruments & Trim Console (stacked neatly above map) -->
       <div class="hud-panel buoy-card" id="buoy-card" style="bottom: 222px;">
-        <div class="buoy-title">⛵ 9m Test Hull · 6-DOF</div>
-        <div class="buoy-metrics">
-          <div><span>STW</span> <strong id="h-stw">0.0 kt</strong></div>
-          <div><span>SOG</span> <strong id="h-sog">0.0 kt</strong></div>
-          <div><span>Heel</span> <strong id="h-heel">0.0°</strong></div>
-          <div><span>Pitch</span> <strong id="h-pitch">0.0°</strong></div>
+        <div class="sail-header-row">
+          <div class="buoy-title">⛵ Sailing Sim</div>
+          <span class="sail-advice-pill" id="sail-advice">Optimal Trim</span>
+          <button class="icon-btn" id="btn-toggle-trim" style="padding:1px 5px;font-size:9px;" title="Collapse / expand sail trim controls">Trim ▾</button>
+        </div>
+
+        <div class="sail-class-row">
+          <button class="sail-mini-btn boat-class-btn active" data-class="light-racer" title="7.5m Sport Skiff (1.35t) — fast acceleration, lively heel, planes & surfs waves at 11-16+ kt">7.5m Light Racer</button>
+          <button class="sail-mini-btn boat-class-btn" data-class="heavy-cruiser" title="11.4m Offshore Cruiser (7.4t) — deep lead ballast keel, tracks through chop, stiff 124° AVS">11.4m Heavy Cruiser</button>
+        </div>
+
+        <div class="sail-inst-row">
+          <div class="sail-rose-wrap" title="Live Wind & Sail Trim Rose (Cyan=AWA, Gold=TWA, White=Main, Blue=Jib, Amber=Rudder)">
+            <svg class="sail-rose-svg" viewBox="0 0 100 100">
+              <circle cx="50" cy="50" r="44" fill="none" stroke="rgba(140,195,230,0.18)" stroke-width="1"/>
+              <line x1="50" y1="6" x2="50" y2="14" stroke="rgba(245,158,11,0.75)" stroke-width="1.6"/>
+              <line x1="94" y1="50" x2="88" y2="50" stroke="rgba(140,195,230,0.28)" stroke-width="1"/>
+              <line x1="6" y1="50" x2="12" y2="50" stroke="rgba(140,195,230,0.28)" stroke-width="1"/>
+              <line x1="50" y1="94" x2="50" y2="88" stroke="rgba(140,195,230,0.28)" stroke-width="1"/>
+              <!-- Hull silhouette pointing UP -->
+              <path d="M50 22 Q60 36 58 68 L55 76 L45 76 L42 68 Q40 36 50 22 Z" fill="rgba(200,225,245,0.16)" stroke="rgba(180,215,240,0.55)" stroke-width="1.3"/>
+              <!-- Live Jib (pivots around forestay bow tack at 50,25) -->
+              <g id="rose-jib" transform="rotate(0 50 25)">
+                <line x1="50" y1="25" x2="50" y2="49" stroke="#7dd3fc" stroke-width="2.4" stroke-linecap="round"/>
+              </g>
+              <!-- Live Mainsail & Boom (pivots around mast at 50,43) -->
+              <g id="rose-main" transform="rotate(0 50 43)">
+                <line x1="50" y1="43" x2="50" y2="73" id="rose-main-line" stroke="#f8fafc" stroke-width="2.8" stroke-linecap="round"/>
+              </g>
+              <!-- Live Rudder blade (pivots at stern 50,76) -->
+              <g id="rose-rudder" transform="rotate(0 50 76)">
+                <line x1="50" y1="76" x2="50" y2="85" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round"/>
+              </g>
+              <!-- True Wind (TWA) Gold Outer Marker -->
+              <g id="rose-twa" transform="rotate(0 50 50)">
+                <circle cx="50" cy="8" r="3.2" fill="#f59e0b"/>
+              </g>
+              <!-- Apparent Wind (AWA) Cyan Pointer -->
+              <g id="rose-awa" transform="rotate(0 50 50)">
+                <polygon points="50,15 46,6 54,6" fill="#38bdf8"/>
+              </g>
+            </svg>
+          </div>
+          <div class="buoy-metrics">
+            <div><span>STW</span> <strong id="h-stw">0.0 kt</strong></div>
+            <div><span>VMG</span> <strong id="h-vmg">0.0 kt</strong></div>
+            <div><span>AWA</span> <strong id="h-awa">0°</strong></div>
+            <div><span>AWS</span> <strong id="h-aws">0 kt</strong></div>
+            <div><span>Heel</span> <strong id="h-heel">0.0°</strong></div>
+            <div><span>UKC</span> <strong id="h-ukc">24m</strong></div>
+            <div><span>SOG</span> <strong id="h-sog">0.0 kt</strong></div>
+            <div><span>Lwy</span> <strong id="h-lwy">0.0°</strong></div>
+          </div>
+        </div>
+
+        <div class="sail-trim-panel" id="sail-trim-panel">
+          <div class="sail-btn-row">
+            <button class="sail-mini-btn emerald active" id="btn-auto-trim" title="Toggle Auto-Trim (T) — manual sheets disable Auto-Trim automatically">Auto-Trim: ON</button>
+            <button class="sail-mini-btn ap-btn active" data-ap="off" title="Manual helm steering (A/D or Q/E)">AP Off</button>
+            <button class="sail-mini-btn ap-btn" data-ap="heading" title="Hold current compass heading">Hdg</button>
+            <button class="sail-mini-btn ap-btn" data-ap="wind" title="Hold current Apparent Wind Angle (Wind Vane)">Wind</button>
+          </div>
+
+          <div class="sail-slider-row">
+            <span class="sail-slider-label">Main</span>
+            <input type="range" id="inp-main-sheet" min="0" max="1" step="0.01" value="0.35" title="Mainsheet trim (W tighten / S ease)" />
+            <span class="sail-slider-val" id="val-main-sheet">35%</span>
+          </div>
+
+          <div class="sail-slider-row">
+            <span class="sail-slider-label">Jib</span>
+            <input type="range" id="inp-jib-sheet" min="0" max="1" step="0.01" value="0.35" title="Jib sheet trim ([ tighten / ] ease)" />
+            <span class="sail-slider-val" id="val-jib-sheet">35%</span>
+          </div>
+
+          <div class="sail-btn-row">
+            <span class="sail-row-tag">Reef</span>
+            <button class="sail-mini-btn reef-btn active" data-reef="0" title="Full Mainsail (1)">Full</button>
+            <button class="sail-mini-btn reef-btn" data-reef="1" title="Reef 1 — 72% area (2)">R1</button>
+            <button class="sail-mini-btn reef-btn" data-reef="2" title="Reef 2 — 48% storm area (3)">R2</button>
+            <button class="sail-mini-btn reef-btn warm" data-reef="3" title="Furl Mainsail (4)">Off</button>
+            <button class="sail-mini-btn active" id="btn-jib-furl" title="Toggle Jib Roller-Furler (J)">Jib</button>
+          </div>
+
+          <div class="sail-slider-row">
+            <span class="sail-slider-label" id="lbl-engine" style="cursor:pointer;" title="Click to set auxiliary engine to Neutral (0%)">Eng</span>
+            <input type="range" id="inp-engine" min="-0.4" max="1" step="0.05" value="0" title="Auxiliary diesel/outboard throttle (reverse -40% to full ahead +100%)" />
+            <span class="sail-slider-val" id="val-engine">0%</span>
+          </div>
         </div>
       </div>
 
@@ -362,7 +450,11 @@ export class NauticalHud {
     const ids = [
       'tele-coords', 'tele-alt', 'tele-time', 'tele-wind', 'tele-waves', 'tele-fetch', 'tele-current', 'tele-temp',
       'val-time', 'val-wx-regime', 'val-wind-spd', 'val-beaufort', 'val-wind-dir', 'val-lee', 'val-thermal', 'val-pwat', 'val-sealevel', 'val-clouds', 'val-haze',
-      'chart-loc-label', 'chart-storm-counts', 'h-stw', 'h-sog', 'h-heel', 'h-pitch',
+      'chart-loc-label', 'chart-storm-counts',
+      'h-stw', 'h-sog', 'h-vmg', 'h-awa', 'h-aws', 'h-heel', 'h-ukc', 'h-lwy',
+      'sail-advice', 'sail-trim-panel', 'btn-toggle-trim', 'btn-auto-trim', 'btn-jib-furl',
+      'val-main-sheet', 'val-jib-sheet', 'val-engine', 'lbl-engine',
+      'rose-main', 'rose-main-line', 'rose-jib', 'rose-rudder', 'rose-awa', 'rose-twa',
       'probe-card', 'probe-list', 'tool-hint',
       'controls-wrapper', 'controls-body', 'controls-collapse-label', 'chart-panel', 'buoy-card',
       'sw-localized-wx', 'sw-dynamic-wx', 'sw-audio', 'sw-hull', 'sw-buoy', 'sw-wind-streams', 'sw-current-grid', 'btn-sails-toggle',
@@ -376,6 +468,9 @@ export class NauticalHud {
     this.inputs.windSpd = this.root.querySelector('#inp-wind-spd') as HTMLInputElement;
     this.inputs.clouds = this.root.querySelector('#inp-clouds') as HTMLInputElement;
     this.inputs.haze = this.root.querySelector('#inp-haze') as HTMLInputElement;
+    this.inputs.mainSheet = this.root.querySelector('#inp-main-sheet') as HTMLInputElement;
+    this.inputs.jibSheet = this.root.querySelector('#inp-jib-sheet') as HTMLInputElement;
+    this.inputs.engine = this.root.querySelector('#inp-engine') as HTMLInputElement;
     this.compassArrowEl = this.root.querySelector('#compass-arrow') as HTMLElement;
   }
 
@@ -627,10 +722,87 @@ export class NauticalHud {
     });
 
     this.root.querySelector('#btn-sails-toggle')?.addEventListener('click', () => {
-      const h = this.sim.testHull.state;
-      h.sailsUp = !h.sailsUp;
-      this.els['btn-sails-toggle'].textContent = h.sailsUp ? 'Sails: Up' : 'Sails: Down';
-      this.els['btn-sails-toggle'].classList.toggle('active', h.sailsUp);
+      const yc = this.sim.yacht.controls;
+      const up = yc.mainReef < 3 || !yc.jibFurled;
+      if (up) {
+        yc.mainReef = 3;
+        yc.jibFurled = true;
+      } else {
+        yc.mainReef = 0;
+        yc.jibFurled = false;
+      }
+    });
+
+    // 6-DOF Sailing Console interactions
+    this.root.querySelector('#btn-toggle-trim')?.addEventListener('click', () => {
+      this.sailTrimExpanded = !this.sailTrimExpanded;
+      this.els['sail-trim-panel'].style.display = this.sailTrimExpanded ? 'flex' : 'none';
+      this.els['btn-toggle-trim'].textContent = this.sailTrimExpanded ? 'Trim ▾' : 'Trim ▸';
+    });
+
+    this.root.querySelectorAll('.boat-class-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cls = (btn as HTMLElement).dataset.class as BoatClassId;
+        this.sim.setBoatClass(cls);
+        this.root.querySelectorAll('.boat-class-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        if (this.sceneMgr.cameraMode === 'hull') {
+          this.sceneMgr.setCameraMode('hull');
+        }
+      });
+    });
+
+    this.root.querySelector('#btn-auto-trim')?.addEventListener('click', () => {
+      this.sim.yacht.controls.autoTrim = !this.sim.yacht.controls.autoTrim;
+    });
+
+    this.root.querySelectorAll('.ap-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const ap = (btn as HTMLElement).dataset.ap as AutopilotMode;
+        const yc = this.sim.yacht.controls;
+        const ys = this.sim.getYachtState();
+        yc.autopilot = ap;
+        if (ap === 'heading') {
+          yc.targetHeadingDeg = this.sim.yacht.getHeadingDeg();
+        } else if (ap === 'wind') {
+          yc.targetAwaDeg = ys.awaDeg;
+        }
+      });
+    });
+
+    const onSheetStart = () => { this.sheetSliderActive = true; };
+    const onSheetEnd = () => { this.sheetSliderActive = false; };
+    window.addEventListener('pointerup', onSheetEnd);
+
+    this.inputs.mainSheet.addEventListener('pointerdown', onSheetStart);
+    this.inputs.mainSheet.addEventListener('input', () => {
+      this.sim.yacht.controls.autoTrim = false;
+      this.sim.yacht.controls.mainSheet = parseFloat(this.inputs.mainSheet.value);
+    });
+
+    this.inputs.jibSheet.addEventListener('pointerdown', onSheetStart);
+    this.inputs.jibSheet.addEventListener('input', () => {
+      this.sim.yacht.controls.autoTrim = false;
+      this.sim.yacht.controls.jibSheet = parseFloat(this.inputs.jibSheet.value);
+    });
+
+    this.root.querySelectorAll('.reef-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const reef = parseInt((btn as HTMLElement).dataset.reef || '0', 10) as ReefLevel;
+        this.sim.yacht.controls.mainReef = reef;
+      });
+    });
+
+    this.root.querySelector('#btn-jib-furl')?.addEventListener('click', () => {
+      this.sim.yacht.controls.jibFurled = !this.sim.yacht.controls.jibFurled;
+    });
+
+    this.inputs.engine.addEventListener('input', () => {
+      this.sim.yacht.controls.engineThrottle = parseFloat(this.inputs.engine.value);
+    });
+    this.els['lbl-engine']?.addEventListener('click', () => {
+      this.sim.yacht.controls.engineThrottle = 0;
+      this.inputs.engine.value = '0';
     });
 
     this.root.querySelector('#btn-clear-drifters')?.addEventListener('click', () => {
@@ -678,8 +850,20 @@ export class NauticalHud {
     const sea = this.sim.getSeaSummary();
     const geo = this.sim.sampleGeographyAtDir(this.sim.focusDir);
     const cur = this.sim.sampleCurrentAtDir(this.sim.focusDir);
-    const hull = this.sim.getTestHullState();
+    const hull = this.sim.getYachtState();
+    const yc = this.sim.yacht.controls;
     const camAlt = this.sceneMgr.getCameraAltitudeM();
+    this.syncCameraChips();
+
+    if (this.sceneMgr.activeTool === 'look') {
+      if (this.sceneMgr.cameraMode === 'hull' || this.sceneMgr.cameraMode === 'helm') {
+        this.els['tool-hint'].textContent =
+          'A/D steer · W/S main sheet · [/] jib sheet · 1-4 reef · J jib · T auto-trim · V helm/chase · Drag to look';
+      } else {
+        this.els['tool-hint'].textContent =
+          'Drag to look · Scroll or R/F to climb into Clouds & Stratosphere · WASD fly · Q/E steer boat · Space splash';
+      }
+    }
 
     this.chart.render(dt, this.sceneMgr.getCameraHeadingDeg());
     this.spectrum.render(sea);
@@ -766,10 +950,73 @@ export class NauticalHud {
     this.els['val-haze'].textContent = `${Math.round(this.sim.config.haze * 100)}%`;
     this.compassArrowEl.style.transform = `rotate(${wind.fromDeg.toFixed(1)}deg)`;
 
+    // Live 6-DOF Sailing Instruments, SVG Wind/Sail Rose & Trim Controls Sync
     this.els['h-stw'].textContent = `${hull.speedThroughWaterKnots.toFixed(1)} kt`;
     this.els['h-sog'].textContent = `${hull.speedOverGroundKnots.toFixed(1)} kt`;
-    this.els['h-heel'].textContent = `${hull.heelDeg.toFixed(1)}°`;
-    this.els['h-pitch'].textContent = `${((hull.pitch * 180) / Math.PI).toFixed(1)}°`;
+    this.els['h-vmg'].textContent = `${hull.vmgKnots.toFixed(1)} kt`;
+    const awaSign = hull.awaDeg >= 0 ? 'S' : 'P';
+    this.els['h-awa'].textContent = `${Math.round(Math.abs(hull.awaDeg))}°${awaSign}`;
+    this.els['h-aws'].textContent = `${hull.awsKnots.toFixed(0)} kt`;
+    this.els['h-heel'].textContent = `${hull.heelDeg.toFixed(0)}°`;
+    this.els['h-lwy'].textContent = `${Math.abs(hull.leewayDeg).toFixed(1)}°`;
+    this.els['h-ukc'].textContent = hull.isGrounded
+      ? 'GRND'
+      : hull.underKeelClearanceM > 99
+      ? '>99m'
+      : `${hull.underKeelClearanceM.toFixed(1)}m`;
+
+    const adviceEl = this.els['sail-advice'];
+    adviceEl.textContent = hull.trimAdvice;
+    adviceEl.className = 'sail-advice-pill';
+    if (hull.isGrounded || hull.isKnockedDown || hull.trimAdvice.includes('Reef') || hull.trimAdvice.includes('Broach')) {
+      adviceEl.classList.add('danger');
+    } else if (hull.isSurfing) {
+      adviceEl.classList.add('surf');
+    } else if (hull.trimAdvice.includes('Luff') || hull.trimAdvice.includes('Stall') || hull.trimAdvice.includes('Irons')) {
+      adviceEl.classList.add('warn');
+    }
+
+    // Update live SVG Sail & Wind Rose (SVG +Y is aft/down, +X is starboard/right, so boomAngleRad < 0 swings to port/-X -> clockwise +deg in SVG!)
+    const mainDegSvg = (-hull.boomAngleRad * 180) / Math.PI;
+    const jibDegSvg = (-hull.jibAngleRad * 180) / Math.PI;
+    const rudDegSvg = (-hull.rudderAngleRad * 180) / Math.PI;
+    this.els['rose-main'].setAttribute('transform', `rotate(${mainDegSvg.toFixed(1)} 50 43)`);
+    this.els['rose-main'].style.opacity = hull.mainReef === 3 ? '0.2' : '1';
+    this.els['rose-main-line'].setAttribute(
+      'stroke',
+      hull.mainStall > 0.45 ? '#f87171' : hull.mainLuff > 0.35 ? '#f59e0b' : '#f8fafc'
+    );
+    this.els['rose-jib'].setAttribute('transform', `rotate(${jibDegSvg.toFixed(1)} 50 25)`);
+    this.els['rose-jib'].style.opacity = hull.jibFurled ? '0.18' : '1';
+    this.els['rose-rudder'].setAttribute('transform', `rotate(${rudDegSvg.toFixed(1)} 50 76)`);
+    this.els['rose-awa'].setAttribute('transform', `rotate(${hull.awaDeg.toFixed(1)} 50 50)`);
+    this.els['rose-twa'].setAttribute('transform', `rotate(${hull.twaDeg.toFixed(1)} 50 50)`);
+
+    // Sync trim sliders & toggle chips cleanly without fighting user drag
+    if (!this.sheetSliderActive) {
+      this.inputs.mainSheet.value = yc.mainSheet.toFixed(2);
+      this.inputs.jibSheet.value = yc.jibSheet.toFixed(2);
+    }
+    const mainTag = hull.mainReef === 3 ? 'OFF' : hull.mainLuff > 0.35 ? 'LUFF' : hull.mainStall > 0.45 ? 'STALL' : `${Math.round(yc.mainSheet * 100)}%`;
+    const jibTag = hull.jibFurled ? 'FURL' : hull.jibLuff > 0.35 ? 'LUFF' : hull.jibStall > 0.45 ? 'STALL' : `${Math.round(yc.jibSheet * 100)}%`;
+    this.els['val-main-sheet'].textContent = mainTag;
+    this.els['val-jib-sheet'].textContent = jibTag;
+    this.els['val-engine'].textContent = `${Math.round(yc.engineThrottle * 100)}%`;
+
+    this.els['btn-auto-trim'].textContent = yc.autoTrim ? 'Auto-Trim: ON' : 'Manual Trim';
+    this.els['btn-auto-trim'].classList.toggle('active', yc.autoTrim);
+
+    this.root.querySelectorAll('.ap-btn').forEach((b) => {
+      b.classList.toggle('active', (b as HTMLElement).dataset.ap === yc.autopilot);
+    });
+    this.root.querySelectorAll('.reef-btn').forEach((b) => {
+      b.classList.toggle('active', parseInt((b as HTMLElement).dataset.reef || '0', 10) === yc.mainReef);
+    });
+    this.els['btn-jib-furl'].classList.toggle('active', !yc.jibFurled);
+    this.els['btn-jib-furl'].textContent = yc.jibFurled ? 'Jib:Off' : 'Jib';
+
+    this.els['btn-sails-toggle'].textContent = hull.sailsUp ? 'Sails: Up' : 'Sails: Down';
+    this.els['btn-sails-toggle'].classList.toggle('active', hull.sailsUp);
 
     const hasProbes = this.sim.probes.length > 0;
     this.els['probe-card'].classList.toggle('visible', hasProbes);
