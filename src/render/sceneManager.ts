@@ -26,6 +26,8 @@ export class SceneManager {
   private readonly geoTexture: THREE.DataTexture;
   private readonly weatherTexture: THREE.DataTexture;
   private readonly extraWeatherTexture: THREE.DataTexture;
+  private readonly cloudDeckTexture: THREE.DataTexture;
+  private readonly cloudMetaTexture: THREE.DataTexture;
   private lastWeatherTexVersion = -1;
   private readonly thermalTexture: THREE.DataTexture;
   private lastThermalTexVersion = -1;
@@ -183,6 +185,34 @@ export class SceneManager {
     this.extraWeatherTexture.wrapT = THREE.ClampToEdgeWrapping;
     this.extraWeatherTexture.flipY = false;
     this.extraWeatherTexture.needsUpdate = true;
+
+    this.cloudDeckTexture = new THREE.DataTexture(
+      p.cloudDeckData,
+      p.texWidth,
+      p.texHeight,
+      THREE.RGBAFormat,
+      THREE.UnsignedByteType
+    );
+    this.cloudDeckTexture.minFilter = THREE.LinearFilter;
+    this.cloudDeckTexture.magFilter = THREE.LinearFilter;
+    this.cloudDeckTexture.wrapS = THREE.RepeatWrapping;
+    this.cloudDeckTexture.wrapT = THREE.ClampToEdgeWrapping;
+    this.cloudDeckTexture.flipY = false;
+    this.cloudDeckTexture.needsUpdate = true;
+
+    this.cloudMetaTexture = new THREE.DataTexture(
+      p.cloudMetaData,
+      p.texWidth,
+      p.texHeight,
+      THREE.RGBAFormat,
+      THREE.UnsignedByteType
+    );
+    this.cloudMetaTexture.minFilter = THREE.LinearFilter;
+    this.cloudMetaTexture.magFilter = THREE.LinearFilter;
+    this.cloudMetaTexture.wrapS = THREE.RepeatWrapping;
+    this.cloudMetaTexture.wrapT = THREE.ClampToEdgeWrapping;
+    this.cloudMetaTexture.flipY = false;
+    this.cloudMetaTexture.needsUpdate = true;
 
     this.audio = new StormAudioEngine();
 
@@ -774,6 +804,8 @@ export class SceneManager {
     if (this.sim.pressure.weatherTexVersion !== this.lastWeatherTexVersion) {
       this.weatherTexture.needsUpdate = true;
       this.extraWeatherTexture.needsUpdate = true;
+      this.cloudDeckTexture.needsUpdate = true;
+      this.cloudMetaTexture.needsUpdate = true;
       this.lastWeatherTexVersion = this.sim.pressure.weatherTexVersion;
     }
     if (this.sim.temperature.thermalTexVersion !== this.lastThermalTexVersion) {
@@ -857,7 +889,7 @@ export class SceneManager {
     this.renderer.setRenderTarget(this.sceneTarget);
     this.renderer.render(this.scene, this.camera);
 
-    // Pass 2: Composite exact depth-tested Rayleigh atmosphere + 3D volumetric clouds + lightning flashes + rain/snow + sea fog!
+    // Pass 2: Composite exact depth-tested Rayleigh atmosphere + 3D volumetric 3-deck WMO clouds + lightning + fog!
     this.atmospherePass.update(
       this.sim,
       this.camera,
@@ -866,6 +898,8 @@ export class SceneManager {
       this.weatherTexture,
       this.extraWeatherTexture,
       this.thermalTexture,
+      this.cloudDeckTexture,
+      this.cloudMetaTexture,
       this.cloudSpinRad
     );
     if (this.motionDebug.isActive()) {

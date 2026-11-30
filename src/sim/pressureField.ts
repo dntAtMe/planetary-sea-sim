@@ -172,6 +172,20 @@ export interface PressureSystemCenter {
   maxSustainedKts?: number;
 }
 
+export type WmoCloudGenus =
+  | 'Clear'
+  | 'Ci'
+  | 'Cs'
+  | 'Cc'
+  | 'As'
+  | 'Ac'
+  | 'Ac len'
+  | 'Ns'
+  | 'Sc'
+  | 'St'
+  | 'Cu'
+  | 'Cb';
+
 export interface LocalWeatherSample {
   /** Sea-level atmospheric pressure in hPa (standard = 1013 hPa) */
   pressureHpa: number;
@@ -211,6 +225,14 @@ export interface LocalWeatherSample {
   inTropicalEye: boolean;
   /** Warm-core Tropical Cyclone eyewall / spiral rainband strength [0..1] */
   tropicalBandStrength: number;
+  /** Independent WMO Low-deck (St/Sc/Cu/Cb) cloud coverage [0..1] */
+  lowDeckCov: number;
+  /** Independent WMO Mid-deck (As/Ac/Ns/Ac len) cloud coverage [0..1] */
+  midDeckCov: number;
+  /** Independent WMO High-deck (Ci/Cs/Cc/Incus) cloud coverage [0..1] */
+  highDeckCov: number;
+  /** Dominant WMO Cloud Genus code overhead (all 10 WMO genera + Ac lenticularis) */
+  dominantCloudGenus: WmoCloudGenus;
   /** Human-readable local weather regime */
   regimeLabel: string;
 }
@@ -348,6 +370,8 @@ export class PlanetaryPressureField {
 
   /** GPU-packed cyclone centers (up to 6 strongest centers x vec4: dirX, dirY, dirZ, signedStrength) */
   public readonly gpuCenters = new Float32Array(6 * 4);
+  /** GPU-packed true angular radii (radians) matching gpuCenters[0..5] for radius-accurate cyclone swirl */
+  public readonly gpuCenterRadii = new Float32Array(6);
 
   /** Deterministic PRNG for emergent baroclinic & tropical cyclogenesis */
   public readonly rng = mulberry32(418273);
@@ -366,6 +390,22 @@ export class PlanetaryPressureField {
    */
   public readonly extraWeatherData: Uint8Array;
   private readonly extraWeatherData32: Uint32Array;
+  /**
+   * Independent 3-Deck WMO Cloud Texture (128x64 RGBA8):
+   *   R = Low-deck coverage [0..1] (St/Sc/Cu/Cb)
+   *   G = Low-deck morphology [0..1] (0.0=St, 0.33=Sc, 0.66=Cu, 1.0=Cb)
+   *   B = Mid-deck coverage [0..1] (As/Ac/Ns/Ac lenticularis)
+   *   A = High-deck coverage [0..1] (Ci/Cs/Cc/Cb Incus anvil)
+   */
+  public readonly cloudDeckData: Uint8Array;
+  /**
+   * Independent 3-Deck WMO Cloud Metadata Texture (128x64 RGBA8):
+   *   R = Mid-deck morphology [0..1] (0.15=As/Ns, 0.55=Ac cellular, 0.95=Ac lenticularis)
+   *   G = High-deck morphology [0..1] (0.15=Ci wispy, 0.50=Cs 22° halo veil, 0.82=Cc mackerel, 1.0=Cb Incus)
+   *   B = Espy LCL normalized base height [0..1]
+   *   A = Optical feature flag: (0.05..0.48)=Virga evaporating streaks, (0.52..1.0)=Mammatus anvil pouches
+   */
+  public readonly cloudMetaData: Uint8Array;
   /** Signed 128x64 orographic lift / Foehn rain-shadow field [-1..+1] */
   public readonly orographicLiftGrid: Float32Array;
   public weatherTexVersion = 1;
@@ -427,6 +467,7 @@ export class PlanetaryPressureField {
   private readonly coarseSynA: Float32Array; // [covAdd, typeNum, typeDen, frontalPrecip]
   private readonly coarseSynB: Float32Array; // [highSub, coldFront, occludedFront, shelfCloud]
   private readonly coarseSynC: Float32Array; // [sqE, sqS, sqWindMs] per 64x32 cell
+  private readonly coarseSynDeck: Float32Array; // [warmAheadCiCs, warmAheadAs, preColdAc, postColdSc] per 64x32 cell
   private readonly coarseMoist: Float32Array; // [moistureFactor, convBoost] per 64x32 cell
   private readonly coarseBaseOut: Float32Array; // [cov, typeNum, typeDen, precip, cape, shelf, calmWindNorm, occByte] per 64x32 cell (stride 8)
   private readonly coarseHasFine: Uint8Array; // 1 if any of the 2x2 fine texels has a tropical or convective splat
@@ -499,6 +540,8 @@ export class PlanetaryPressureField {
     this.weatherData32 = new Uint32Array(this.weatherData.buffer, this.weatherData.byteOffset, count);
     this.extraWeatherData = new Uint8Array(count * 4);
     this.extraWeatherData32 = new Uint32Array(this.extraWeatherData.buffer, this.extraWeatherData.byteOffset, count);
+    this.cloudDeckData = new Uint8Array(count * 4);
+    this.cloudMetaData = new Uint8Array(count * 4);
     this.orographicLiftGrid = new Float32Array(count);
 
     this.gridDirs = new Float32Array(count * 3);
@@ -544,6 +587,7 @@ export class PlanetaryPressureField {
     this.coarseSynA = new Float32Array(cCount * 4);
     this.coarseSynB = new Float32Array(cCount * 4);
     this.coarseSynC = new Float32Array(cCount * 3);
+    this.coarseSynDeck = new Float32Array(cCount * 4);
     this.coarseMoist = new Float32Array(cCount * 2);
     this.coarseBaseOut = new Float32Array(cCount * 8);
     this.coarseHasFine = new Uint8Array(cCount);
@@ -1958,11 +2002,13 @@ export class PlanetaryPressureField {
         this.gpuCenters[b + 1] = c.dir.y;
         this.gpuCenters[b + 2] = c.dir.z;
         this.gpuCenters[b + 3] = (c.deltaHpa / 40.0) * c.intensity;
+        this.gpuCenterRadii[i] = clamp(c.radiusRad, 0.14, 0.62);
       } else {
         this.gpuCenters[b + 0] = 0;
         this.gpuCenters[b + 1] = 1;
         this.gpuCenters[b + 2] = 0;
         this.gpuCenters[b + 3] = 0;
+        this.gpuCenterRadii[i] = 0.36;
       }
     }
   }
@@ -2751,6 +2797,41 @@ export class PlanetaryPressureField {
       regimeLabel = 'Sunny Dry Slot';
     }
 
+    // Read synchronized 3-deck WMO cloud coverage & morphology at this location
+    const ixDeck = ((Math.floor(uv.u * this.texWidth) % this.texWidth) + this.texWidth) % this.texWidth;
+    const iyDeck = clamp(Math.floor(uv.v * this.texHeight), 0, this.texHeight - 1);
+    const dPtr = (iyDeck * this.texWidth + ixDeck) << 2;
+    const lowDeckCov = this.cloudDeckData[dPtr + 0] / 255.0;
+    const lowDeckType = this.cloudDeckData[dPtr + 1] / 255.0;
+    const midDeckCov = this.cloudDeckData[dPtr + 2] / 255.0;
+    const highDeckCov = this.cloudDeckData[dPtr + 3] / 255.0;
+    const midDeckType = this.cloudMetaData[dPtr + 0] / 255.0;
+    const highDeckType = this.cloudMetaData[dPtr + 1] / 255.0;
+
+    let dominantCloudGenus: WmoCloudGenus = 'Clear';
+    if (inTropicalEye) {
+      dominantCloudGenus = 'Clear';
+    } else if (
+      (lowDeckCov > 0.34 && lowDeckType > 0.78) ||
+      front.tropicalEyewall > 0.38 ||
+      (front.coldFront > 0.44 && front.precip > 0.25)
+    ) {
+      dominantCloudGenus = 'Cb';
+    } else if (front.warmFront > 0.36 && front.precip > 0.24) {
+      dominantCloudGenus = 'Ns';
+    } else if (midDeckCov > 0.26 && midDeckType > 0.78) {
+      dominantCloudGenus = 'Ac len';
+    } else if (lowDeckCov >= midDeckCov && lowDeckCov >= highDeckCov && lowDeckCov > 0.14) {
+      if (lowDeckType < 0.22) dominantCloudGenus = front.precip > 0.28 ? 'Ns' : 'St';
+      else if (lowDeckType < 0.50) dominantCloudGenus = 'Sc';
+      else if (lowDeckType < 0.80) dominantCloudGenus = 'Cu';
+      else dominantCloudGenus = 'Cb';
+    } else if (midDeckCov >= highDeckCov && midDeckCov > 0.14) {
+      dominantCloudGenus = midDeckType < 0.36 ? (front.precip > 0.30 ? 'Ns' : 'As') : 'Ac';
+    } else if (highDeckCov > 0.12) {
+      dominantCloudGenus = highDeckType < 0.34 ? 'Ci' : highDeckType < 0.68 ? 'Cs' : 'Cc';
+    }
+
     return {
       pressureHpa: pC,
       windEastMs,
@@ -2771,6 +2852,10 @@ export class PlanetaryPressureField {
       orographicLift: front.orographicLift,
       inTropicalEye,
       tropicalBandStrength: localizedWeather ? front.tropicalBandStrength : 0,
+      lowDeckCov,
+      midDeckCov,
+      highDeckCov,
+      dominantCloudGenus,
       regimeLabel,
     };
   }
@@ -3143,6 +3228,7 @@ export class PlanetaryPressureField {
     const synA = this.coarseSynA;
     const synB = this.coarseSynB;
     const synC = this.coarseSynC;
+    const synDeck = this.coarseSynDeck;
     const active = this.coarseSynActive;
     const rowSin = this.coarseRowSinLat;
     const rowCos = this.coarseRowCosLat;
@@ -3240,6 +3326,10 @@ export class PlanetaryPressureField {
           synC[p3] = 0;
           synC[p3 + 1] = 0;
           synC[p3 + 2] = 0;
+          synDeck[p4] = 0;
+          synDeck[p4 + 1] = 0;
+          synDeck[p4 + 2] = 0;
+          synDeck[p4 + 3] = 0;
         }
 
         const hcRn = r * invHeadR;
@@ -3286,8 +3376,22 @@ export class PlanetaryPressureField {
           }
         }
 
+        // Pre-cold-front Altocumulus (Ac) wave & Post-cold-front open-cell Stratocumulus (Sc)
+        if (r > coldStart && r < 0.72) {
+          const preAcN = (aheadDist - 0.13) * (1.0 / 0.075);
+          if (preAcN > -2.5 && preAcN < 2.5) {
+            const preAc = fastExpNeg(preAcN * preAcN) * str * 0.72;
+            if (preAc > synDeck[p4 + 2]) synDeck[p4 + 2] = preAc;
+          }
+          const postScN = (-aheadDist - 0.19) * (1.0 / 0.12);
+          if (postScN > -2.5 && postScN < 2.5) {
+            const postSc = fastExpNeg(postScN * postScN) * str * 0.65;
+            if (postSc > synDeck[p4 + 3]) synDeck[p4 + 3] = postSc;
+          }
+        }
+
         let warmFront = 0.0;
-        if (r < 0.62) {
+        if (r < 0.72) {
           const warmAz = warmBaseRad + r * warmSlopeRad;
           let wDiff = ang - warmAz;
           if (wDiff > Math.PI) wDiff -= TWO_PI;
@@ -3295,12 +3399,26 @@ export class PlanetaryPressureField {
           if (wDiff > Math.PI) wDiff -= TWO_PI;
           else if (wDiff < -Math.PI) wDiff += TWO_PI;
           const wArcN = r * (wDiff < 0 ? -wDiff : wDiff) * (1.0 / 0.155);
-          if (wArcN < 3.0) {
-            t = (r - warmStart) * 10.0;
-            const wIn = t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3.0 - 2.0 * t);
-            t = (r - 0.38) * (1.0 / 0.24);
-            const wOut = 1.0 - (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3.0 - 2.0 * t));
-            warmFront = fastExpNeg(wArcN * wArcN) * wIn * wOut * warmScale;
+          t = (r - warmStart) * 10.0;
+          const wIn = t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3.0 - 2.0 * t);
+          t = (r - 0.38) * (1.0 / 0.28);
+          const wOut = 1.0 - (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3.0 - 2.0 * t));
+          const wLenMask = wIn * wOut;
+          if (wArcN < 3.0 && r < 0.62) {
+            warmFront = fastExpNeg(wArcN * wArcN) * wLenMask * warmScale;
+          }
+          // Textbook Norwegian Warm-Front approaching deck sequence (poleward-east ahead of surface warm front):
+          //   Far ahead (0.18..0.44 rad): High Ci / Cs ice-crystal veil (22° halo!)
+          //   Mid ahead (0.04..0.24 rad): Lowering As Altostratus grey sheet
+          const aheadWarm = r * (-wDiff * h);
+          if (aheadWarm > -0.05 && aheadWarm < 0.50 && wLenMask > 0.02) {
+            const ciN = (aheadWarm - 0.24) * (1.0 / 0.14);
+            const ciCs = fastExpNeg(ciN * ciN) * wLenMask * warmScale * 0.92;
+            if (ciCs > synDeck[p4 + 0]) synDeck[p4 + 0] = ciCs;
+
+            const asN = (aheadWarm - 0.10) * (1.0 / 0.10);
+            const asCov = fastExpNeg(asN * asN) * wLenMask * warmScale * 0.88;
+            if (asCov > synDeck[p4 + 1]) synDeck[p4 + 1] = asCov;
           }
         }
 
@@ -3478,6 +3596,7 @@ export class PlanetaryPressureField {
     let hasFineActive = false;
     if (localizedWeather) {
       this.coarseSynActive.fill(0);
+      this.coarseSynDeck.fill(0);
       this.coarseHasFine.fill(0);
       this.tropActive.fill(0);
 
@@ -3523,7 +3642,182 @@ export class PlanetaryPressureField {
       this.combineWeatherGeneral(sunDir, simTimeSec, globalCloudBias, localizedWeather, hasFineActive);
     }
 
+    // Pass 4: Synthesize independent 3-deck WMO cloud coverage & morphology (all 10 genera + Ac lenticularis)
+    this.rebuildCloudDeckTextures(localizedWeather, hasFineActive);
+
     this.weatherTexVersion++;
+  }
+
+  /**
+   * Pass 4: Decomposes synoptic fronts, convective CAPE/cells, thermal boundary-layer stability,
+   * Espy LCL, and mountain lee-waves into 3 independent WMO cloud decks:
+   *   cloudDeckData (128x64 RGBA8):
+   *     R = Low-deck coverage [0..1] (St / Sc / Cu / Cb base)
+   *     G = Low-deck type     [0..1] (0.00=St, 0.33=Sc cellular, 0.66=Cu cauliflower, 1.00=Cb tower)
+   *     B = Mid-deck coverage [0..1] (As / Ac / Ns / Ac lenticularis)
+   *     A = High-deck coverage[0..1] (Ci / Cs 22° halo / Cc mackerel / Cb Incus anvil)
+   *   cloudMetaData (128x64 RGBA8):
+   *     R = Mid-deck type     [0..1] (0.15=As/Ns veil, 0.55=Ac cells, 0.95=Ac lenticularis)
+   *     G = High-deck type    [0..1] (0.15=Ci streaks, 0.50=Cs halo sheet, 0.82=Cc ripples, 1.00=Cb Incus)
+   *     B = Espy LCL norm     [0..1] (dynamic cloud base elevation)
+   *     A = Virga / Mammatus  [0..1] (0.05..0.48=Virga dry-air rain streaks, 0.52..1.0=Mammatus anvil pouches)
+   */
+  private rebuildCloudDeckTextures(localizedWeather: boolean, hasFineActive: boolean): void {
+    const W = this.texWidth;
+    const H = this.texHeight;
+    const wx = this.weatherData;
+    const ex = this.extraWeatherData;
+    const deck = this.cloudDeckData;
+    const meta = this.cloudMetaData;
+    const oro = this.orographicLiftGrid;
+    const elev = this.gridElev;
+    const synDeck = this.coarseSynDeck;
+    const cAct = this.coarseSynActive;
+    const tAct = this.tropActive;
+    const tMeta = this.tropMeta;
+    const temp = this.temperature;
+    const thData = temp && temp.texWidth === W && temp.texHeight === H ? temp.thermalData : null;
+    const lclGrid = temp && temp.texWidth === W && temp.texHeight === H ? temp.lclNormGrid : null;
+    const inv255 = 1.0 / 255.0;
+
+    for (let iy = 0; iy < H; iy++) {
+      const row = iy << 7;
+      const cy = iy >> 1;
+      const cRow = cy << 6;
+      const absLat = Math.abs(0.5 - (iy + 0.5) / H) * Math.PI;
+      // Subtle jet-stream cirrus corridor around mid-latitudes (~35°-60°)
+      const jetBand = fastExpNeg(Math.pow((absLat - 0.82) * 3.2, 2.0));
+
+      for (let ix = 0; ix < W; ix++) {
+        const idx = row + ix;
+        const p4 = idx << 2;
+        const cIdx = cRow + (ix >> 1);
+
+        const cov = wx[p4 + 0] * inv255;
+        const cType = wx[p4 + 1] * inv255;
+        const precip = wx[p4 + 2] * inv255;
+        const windNorm = wx[p4 + 3] * inv255;
+        const cape = ex[p4 + 0] * inv255;
+        const occ = ex[p4 + 3] * inv255;
+
+        const fog = thData ? thData[p4 + 2] * inv255 : 0.0;
+        // thData.a = 0.5 - airSeaDeltaC/14 => >0.5 unstable, <0.5 stable inversion
+        const instab = thData ? thData[p4 + 3] * inv255 : 0.5;
+        const lclNorm = lclGrid ? lclGrid[idx] : 0.36;
+
+        let warmCiCs = 0.0;
+        let warmAs = 0.0;
+        let preAc = 0.0;
+        let postSc = 0.0;
+        if (localizedWeather && cAct[cIdx] !== 0) {
+          const cp4 = cIdx << 2;
+          warmCiCs = synDeck[cp4 + 0];
+          warmAs = synDeck[cp4 + 1];
+          preAc = synDeck[cp4 + 2];
+          postSc = synDeck[cp4 + 3];
+        }
+
+        // Calm Tropical Cyclone Eye suppresses all 3 decks cleanly!
+        let eyeSuppress = 0.0;
+        let tropBand = 0.0;
+        if (hasFineActive && tAct[idx] !== 0) {
+          const tEye = tMeta[p4 + 0];
+          tropBand = tMeta[p4 + 1];
+          if (tEye > 0.25) {
+            const et = Math.min(1.0, (tEye - 0.25) * (1.0 / 0.53));
+            eyeSuppress = et * et * (3.0 - 2.0 * et);
+          }
+        }
+
+        // 1. LOW DECK (St / Sc / Cu / Cb):
+        const cbFactor = Math.max(
+          smoothstep(0.66, 0.92, cType) * smoothstep(0.28, 0.65, cov),
+          tropBand * 0.95
+        );
+        const stFactor = clamp(fog * 0.85 + smoothstep(0.45, 0.16, instab) * 0.65, 0.0, 1.0);
+        const lowCov = clamp(
+          cov * (0.86 + 0.18 * cbFactor) + postSc * 0.38 + fog * 0.35 - warmCiCs * 0.15 * (1.0 - cov),
+          0.0,
+          1.0
+        ) * (1.0 - eyeSuppress * 0.92);
+
+        // Map Low-deck type: 0.00=St, 0.33=Sc cellular, 0.66=Cu cauliflower, 1.00=Cb towering
+        let lowType = 0.56;
+        if (cbFactor > 0.25) {
+          lowType = 0.66 + cbFactor * 0.34;
+        } else if (stFactor > 0.42 && precip < 0.25) {
+          lowType = clamp(0.18 - stFactor * 0.16, 0.02, 0.25); // Stratus
+        } else if (postSc > 0.22 || (instab >= 0.42 && instab <= 0.62 && cov > 0.32 && cType < 0.56)) {
+          lowType = 0.32 + Math.max(0, instab - 0.45) * 0.45; // Stratocumulus rolls/cells
+        } else {
+          // Fair-weather Cumulus (0.64) shifting down toward Sc (0.36) in stable air or up toward Cu congestus (0.78) in unstable CAPE
+          lowType = clamp(0.34 + instab * 0.52 + cape * 0.22, 0.08, 0.96);
+        }
+
+        // 2. MID DECK (As / Ac / Ns / Ac lenticularis):
+        // Orographic lee-wave Lenticular clouds downwind of mountain ridges (oro < -0.06, high nearby terrain, brisk wind)
+        const oroVal = oro[idx];
+        const lentiSignal =
+          oroVal < -0.06 && elev[idx] > 180.0 && windNorm > 0.20
+            ? clamp(smoothstep(-0.06, -0.34, oroVal) * smoothstep(180.0, 950.0, elev[idx]) * smoothstep(0.18, 0.55, windNorm), 0, 1)
+            : 0.0;
+        const nsSheet = smoothstep(0.28, 0.72, precip) * smoothstep(0.55, 0.22, cType) * 0.85;
+        const midCov = clamp(
+          Math.max(warmAs * 0.92, preAc * 0.82, nsSheet, occ * 0.78, lentiSignal * 0.88, cov * smoothstep(0.48, 0.22, cType) * 0.68),
+          0.0,
+          1.0
+        ) * (1.0 - eyeSuppress * 0.92);
+
+        let midType = 0.52; // default Ac
+        if (lentiSignal > 0.26) {
+          midType = 0.95; // Ac lenticularis smooth stacked lenses!
+        } else if (warmAs > preAc * 0.85 || nsSheet > 0.32 || occ > 0.35) {
+          midType = 0.16; // Altostratus / Nimbostratus smooth grey sheet
+        } else {
+          midType = 0.56; // Altocumulus cellular mackerel/waves
+        }
+
+        // 3. HIGH DECK (Ci / Cs 22° halo / Cc mackerel / Cb Incus anvil):
+        const incusAnvil = clamp(cbFactor * (0.72 + 0.35 * cape) + tropBand * 0.85, 0.0, 1.0);
+        const jetCirrus = jetBand * smoothstep(0.24, 0.65, windNorm) * 0.34;
+        const highCov = clamp(
+          Math.max(warmCiCs * 0.94, incusAnvil * 0.96, occ * 0.68, jetCirrus, cov * 0.28),
+          0.0,
+          1.0
+        ) * (1.0 - eyeSuppress * 0.94);
+
+        let highType = 0.18; // Ci fibrous streaks
+        if (incusAnvil > 0.36) {
+          highType = 0.96; // Cb Incus dense anvil shield
+        } else if (warmCiCs > 0.32) {
+          // Far leading edge = wispy Ci (0.20), closer thickening veil = Cs halo sheet (0.52)
+          highType = warmAs > 0.18 ? 0.52 : 0.24;
+        } else if (preAc > 0.25 && windNorm > 0.30) {
+          highType = 0.82; // Cirrocumulus high rippled mackerel sky
+        }
+
+        // 4. Virga (0.06..0.46) vs Mammatus (0.56..0.98) optical feature channel:
+        let featureByte = 0;
+        if (incusAnvil > 0.48 && (cape > 0.42 || tropBand > 0.45)) {
+          const mamm = clamp((incusAnvil - 0.42) * 1.5, 0, 1);
+          featureByte = Math.round((0.54 + mamm * 0.44) * 255);
+        } else if (midCov > 0.32 && lclNorm > 0.48 && precip > 0.06 && precip < 0.42) {
+          // Dry sub-cloud air (high LCL) evaporates mid-level precipitation streaks into Virga!
+          const virga = clamp(smoothstep(0.46, 0.82, lclNorm) * smoothstep(0.05, 0.34, precip), 0, 1);
+          featureByte = Math.round(virga * 0.46 * 255);
+        }
+
+        deck[p4 + 0] = (lowCov * 255 + 0.5) | 0;
+        deck[p4 + 1] = (lowType * 255 + 0.5) | 0;
+        deck[p4 + 2] = (midCov * 255 + 0.5) | 0;
+        deck[p4 + 3] = (highCov * 255 + 0.5) | 0;
+
+        meta[p4 + 0] = (midType * 255 + 0.5) | 0;
+        meta[p4 + 1] = (highType * 255 + 0.5) | 0;
+        meta[p4 + 2] = (clamp(lclNorm, 0, 1) * 255 + 0.5) | 0;
+        meta[p4 + 3] = featureByte;
+      }
+    }
   }
 
   /**

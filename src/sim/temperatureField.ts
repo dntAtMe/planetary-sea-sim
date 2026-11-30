@@ -23,6 +23,8 @@ const REAL_BALTIC_LON_MAX = 30.5;
 const REAL_BALTIC_LAT_MIN = 53.3;
 const REAL_BALTIC_LAT_MAX = 66.2;
 
+export type FogKind = 'none' | 'advection' | 'sea-smoke' | 'radiation';
+
 export interface ThermalSample {
   /** Sea Surface Temperature in °C (typical range ~-1.8..30.8°C) */
   sstC: number;
@@ -34,8 +36,18 @@ export interface ThermalSample {
   airSeaDeltaC: number;
   /** Local Ekman coastal upwelling cooling anomaly in °C (0..10°C) */
   upwellingDropC: number;
-  /** Localized marine advection sea-fog density [0..1] */
+  /** Localized near-surface fog density [0..1] (Advection Sea-Fog, Arctic Sea Smoke, or Land Radiation Fog) */
   marineFogDensity: number;
+  /** Active physical fog formation mechanism */
+  fogKind: FogKind;
+  /** Espy Lifting Condensation Level (cloud base height) in meters (~120..3200 m) */
+  lclMeters: number;
+  /** Normalized LCL height [0..1] for volumetric cloud base placement */
+  lclNorm: number;
+  /** 4-level parcel buoyancy Convective Available Potential Energy in J/kg (0..3800) */
+  capeJkg: number;
+  /** Low-level Convective Inhibition in J/kg (0..320) */
+  cinJkg: number;
   /** Monin-Obukhov boundary-layer stability multiplier on wind gusts (~0.58 cold inversion .. 1.0 neutral .. ~1.32 unstable) */
   stabilityGustFactor: number;
   /** Boundary-layer coupling multiplier on 10m wind (~0.78 cold inversion .. 1.0 neutral .. ~1.12 unstable) */
@@ -46,6 +58,85 @@ export interface ThermalSample {
   seaBreezeS: number;
   /** Human-readable thermal / fog / stability regime label */
   thermalLabel: string;
+}
+
+export interface SoundingResult {
+  lclMeters: number;
+  lclNorm: number;
+  capeJkg: number;
+  cinJkg: number;
+}
+
+/**
+ * Fast 4-level thermodynamic parcel sounding:
+ *  - Espy LCL: z_LCL = 125 * (T - T_d) m
+ *  - Dry adiabatic ascent (9.8 °C/km) to LCL, then temperature-dependent moist adiabatic ascent
+ *  - Integrates positive buoyancy (CAPE, J/kg) and boundary-layer negative buoyancy cap (CIN, J/kg)
+ */
+export function computeThermodynamicSounding(
+  airTempC: number,
+  dewPointC: number,
+  airSeaDeltaC: number,
+  highFactor: number,
+  frontalLift: number,
+  isLand: boolean
+): SoundingResult {
+  const spread = Math.max(0.2, airTempC - dewPointC);
+  const lclMeters = clamp(125.0 * spread, 120.0, 3200.0);
+  const lclNorm = clamp((lclMeters - 160.0) / 2140.0, 0.0, 1.0);
+  const lclKm = lclMeters * 0.001;
+
+  // Environmental tropospheric lapse rate (°C/km):
+  // Standard ~6.5 °C/km, steeper in unstable cold-over-warm air or frontal lift, shallower under high-pressure subsidence
+  const unstabBonus = !isLand ? clamp(-airSeaDeltaC * 0.14, -0.55, 0.75) : clamp((airTempC - 16.0) * 0.04, -0.35, 0.65);
+  const envLapse = clamp(6.45 + unstabBonus + frontalLift * 0.62 - highFactor * 0.85, 5.1, 7.85);
+  // Boundary-layer warm cap / marine inversion anomaly at ~0.8–1.5 km (°C)
+  const capWarmingC = (!isLand ? Math.max(0, airSeaDeltaC) * 0.65 : 0.0) + highFactor * 2.4 - frontalLift * 1.4;
+
+  // Temperature-dependent moist adiabatic lapse rate (°C/km): ~4.4 in warm tropics -> ~7.6 in cold polar air
+  const tLclC = airTempC - 9.8 * lclKm;
+  const moistLapseBase = clamp(4.25 + 3.35 * Math.exp(-Math.max(-18.0, tLclC + 10.0) / 19.0), 4.2, 7.9);
+
+  // 4-level midpoint heights (km) and layer thicknesses (m)
+  const levelsKm = [1.0, 2.5, 5.0, 8.2];
+  const dzM = [1200.0, 1800.0, 2800.0, 3200.0];
+
+  let capeJkg = 0.0;
+  let cinJkg = 0.0;
+  const g = 9.81;
+
+  for (let i = 0; i < 4; i++) {
+    const zKm = levelsKm[i];
+    // Parcel temperature at zKm
+    let tParcelC: number;
+    if (zKm <= lclKm) {
+      tParcelC = airTempC - 9.8 * zKm;
+    } else {
+      const aboveKm = zKm - lclKm;
+      // Moist lapse steepens slightly aloft as water vapor condenses out
+      const effMoistLapse = moistLapseBase + aboveKm * 0.19;
+      tParcelC = tLclC - effMoistLapse * aboveKm;
+    }
+
+    // Environmental temperature at zKm (includes subsidence/marine inversion lid near 1–2.5 km)
+    const invWeight = i === 0 ? 0.85 : i === 1 ? 0.55 : 0.10;
+    const tEnvC = airTempC - envLapse * zKm + Math.max(0, capWarmingC) * invWeight;
+    const tEnvK = Math.max(200.0, tEnvC + 273.15);
+    const dT = tParcelC - tEnvC;
+
+    if (dT > 0) {
+      capeJkg += g * (dT / tEnvK) * dzM[i];
+    } else if (i <= 1) {
+      cinJkg += g * (-dT / tEnvK) * dzM[i];
+    }
+  }
+
+  return {
+    lclMeters,
+    lclNorm,
+    capeJkg: clamp(capeJkg, 0, 3800),
+    cinJkg: clamp(cinJkg, 0, 320),
+  };
 }
 
 function wrapLonDiffDeg(lon: number, centerLon: number): number {
@@ -217,6 +308,8 @@ export class PlanetaryTemperatureField {
   public readonly texWidth = 128;
   public readonly texHeight = 64;
   public readonly thermalData: Uint8Array;
+  /** Per-texel normalized Espy LCL height [0..1] (160m..2300m) for 3-deck volumetric cloud bases */
+  public readonly lclNormGrid: Float32Array;
   public thermalTexVersion = 1;
 
   // Precomputed 64x32 upwelling grid geometry & geography metadata
@@ -327,6 +420,8 @@ export class PlanetaryTemperatureField {
     // Precompute 128x64 thermal texture grid geometry & static geography
     const tCount = this.texWidth * this.texHeight;
     this.thermalData = new Uint8Array(tCount * 4);
+    this.lclNormGrid = new Float32Array(tCount);
+    this.lclNormGrid.fill(0.35);
     this.texDirs = new Float32Array(tCount * 3);
     this.texEastX = new Float32Array(tCount);
     this.texEastZ = new Float32Array(tCount);
@@ -913,11 +1008,17 @@ export class PlanetaryTemperatureField {
     highFactor: number,
     windSpeedMs: number,
     pwatMm?: number,
-    diurnalIndex = 0
+    diurnalIndex = 0,
+    frontalLift = 0
   ): {
     dewPointC: number;
     airSeaDeltaC: number;
     marineFogDensity: number;
+    fogKind: FogKind;
+    lclMeters: number;
+    lclNorm: number;
+    capeJkg: number;
+    cinJkg: number;
     stabilityGustFactor: number;
     stabilityWindFactor: number;
     thermalLabel: string;
@@ -947,17 +1048,31 @@ export class PlanetaryTemperatureField {
     const b = 237.7;
     const gamma = (a * airTempC) / (b + airTempC) + Math.log(rh);
     const dewPointC = Math.min(airTempC, (b * gamma) / (a - gamma));
+    const dewSpread = Math.max(0, airTempC - dewPointC);
 
-    // Marine Advection Sea-Fog (strictly over water)
+    // Physical 4-level thermodynamic sounding (Espy LCL + parcel CAPE & CIN)
+    const sounding = computeThermodynamicSounding(
+      airTempC,
+      dewPointC,
+      airSeaDeltaC,
+      highFactor,
+      frontalLift,
+      isLand
+    );
+
+    // Near-surface fog physics:
+    //  1) Marine Advection Sea-Fog (warm moist air over cold water / upwelling)
+    //  2) Arctic Sea Smoke / Steam Fog (frigid air airSeaDeltaC < -7.5°C over open warmer sea)
+    //  3) Pre-Dawn Land Radiation Fog (clear calm nights/valleys near dew point)
     let marineFogDensity = 0;
+    let fogKind: FogKind = 'none';
+
     if (!isLand) {
-      // Triggered when warm humid air flows over cold water (airSeaDeltaC > +1.8°C)
+      // 1. Marine Advection Sea-Fog (warm humid air over cold water)
       const inversionTrigger = smoothstep(1.8, 5.8, airSeaDeltaC);
       const upwellBoost = smoothstep(1.6, 5.4, upwellingDropC) * smoothstep(1.1, 3.2, airSeaDeltaC) * 0.42;
-      const dewSpread = Math.max(0, airTempC - dewPointC);
       const moistureSupport = smoothstep(5.4, 0.7, dewSpread);
 
-      // Subtle early-morning coastal radiation/advection fog boost near dawn (diurnalIndex < -0.35, calm winds) over cool bays
       let dawnCoastalBoost = 0;
       if (diurnalIndex < -0.35) {
         const dawnStrength = smoothstep(-0.35, -0.78, diurnalIndex);
@@ -967,30 +1082,49 @@ export class PlanetaryTemperatureField {
         dawnCoastalBoost = dawnStrength * calmWind * coolBayMask * nearSatSupport * 0.34;
       }
 
-      // Gentle wind-mixing dissipation above ~24 kt (~12.3 m/s): smoothstep(15, 8, windSpeedMs)
       const windMixFactor = smoothstep(15.0, 8.0, windSpeedMs);
-
       const coastFade = smoothstep(0.0, -14.0, coastSdf);
-      const rawFog =
+      const rawAdvection =
         clamp(inversionTrigger * 0.92 + upwellBoost + dawnCoastalBoost, 0, 1) *
         (0.42 + 0.58 * moistureSupport) *
         windMixFactor;
 
+      // 2. Arctic Sea Smoke (evaporation steam fog when frigid air blows over unfrozen water)
+      const rawSeaSmoke =
+        airSeaDeltaC < -7.0 && sstC > 0.2
+          ? smoothstep(-7.0, -13.5, airSeaDeltaC) *
+            smoothstep(0.2, 2.5, sstC) *
+            smoothstep(16.0, 6.5, windSpeedMs) *
+            0.82
+          : 0.0;
+
+      const rawFog = Math.max(rawAdvection, rawSeaSmoke);
       if (rawFog > 1e-4 && coastFade > 1e-4) {
-        // Coherent 3D spherical patchiness so fog forms distinct, navigable drifting banks
         const drift = simTimeSec * 0.0032;
         const n1 = fbm2D(u.x * 11.5 + drift, u.z * 11.5 + u.y * 8.4 - drift * 0.55, 3);
         const n2 = fbm2D(u.z * 15.2 - drift * 0.75, u.y * 15.2 + u.x * 9.2 + 3.7, 2);
         const bankNoise = n1 * 0.65 + n2 * 0.35;
         const fogBankMask = smoothstep(-0.20, 0.34, bankNoise);
         marineFogDensity = clamp(rawFog * (0.12 + 1.02 * fogBankMask) * coastFade, 0, 1);
+        if (marineFogDensity >= 0.12) {
+          fogKind = rawSeaSmoke > rawAdvection ? 'sea-smoke' : 'advection';
+        }
+      }
+    } else if (diurnalIndex < -0.35 && cloudCoverage < 0.42 && windSpeedMs < 4.5 && dewSpread < 3.4) {
+      // 3. Pre-Dawn Land Radiation Fog (calm clear night radiative cooling to dew point)
+      const nightStr = smoothstep(-0.35, -0.82, diurnalIndex);
+      const clearStr = smoothstep(0.42, 0.08, cloudCoverage);
+      const calmStr = smoothstep(4.5, 1.2, windSpeedMs);
+      const satStr = smoothstep(3.4, 0.6, dewSpread);
+      const rawRad = nightStr * clearStr * calmStr * satStr * 0.78;
+      if (rawRad > 0.02) {
+        const patch = smoothstep(-0.22, 0.35, fbm2D(u.x * 14.0, u.z * 14.0 + u.y * 11.0, 2));
+        marineFogDensity = clamp(rawRad * (0.20 + 0.95 * patch), 0, 0.85);
+        if (marineFogDensity >= 0.12) fogKind = 'radiation';
       }
     }
 
     // Monin-Obukhov boundary-layer stability multipliers on gusts & 10m wind coupling:
-    //  - Cold inversion (airSeaDeltaC > 0): gusts ~0.58, 10m wind ~0.78
-    //  - Neutral (airSeaDeltaC == 0): 1.00 / 1.00
-    //  - Unstable warm water (airSeaDeltaC < 0): gusts ~1.32, 10m wind ~1.12
     let stabilityGustFactor: number;
     let stabilityWindFactor: number;
     if (airSeaDeltaC >= 0) {
@@ -1005,8 +1139,13 @@ export class PlanetaryTemperatureField {
 
     // Thermal / Fog / Stability regime classification
     let thermalLabel = 'Mild Maritime';
-    if (marineFogDensity >= 0.35) {
-      thermalLabel = 'Advection Sea Fog';
+    if (marineFogDensity >= 0.32) {
+      thermalLabel =
+        fogKind === 'sea-smoke'
+          ? 'Arctic Sea Smoke'
+          : fogKind === 'radiation'
+            ? 'Radiation Fog'
+            : 'Advection Sea Fog';
     } else if (!isLand && upwellingDropC >= 3.0) {
       thermalLabel = 'Cold Upwelling';
     } else if (airTempC <= 1.0) {
@@ -1021,6 +1160,11 @@ export class PlanetaryTemperatureField {
       dewPointC,
       airSeaDeltaC,
       marineFogDensity,
+      fogKind,
+      lclMeters: sounding.lclMeters,
+      lclNorm: sounding.lclNorm,
+      capeJkg: sounding.capeJkg,
+      cinJkg: sounding.cinJkg,
       stabilityGustFactor,
       stabilityWindFactor,
       thermalLabel,
@@ -1087,11 +1231,21 @@ export class PlanetaryTemperatureField {
     );
 
     const windSpeedMs = Math.hypot(pressureSample.windEastMs, pressureSample.windSouthMs);
+    const frontalLift = clamp(
+      Math.max(pressureSample.coldFrontStrength, pressureSample.tropicalBandStrength, pressureSample.orographicLift * 0.5),
+      0,
+      1
+    );
 
     const {
       dewPointC,
       airSeaDeltaC,
       marineFogDensity,
+      fogKind,
+      lclMeters,
+      lclNorm,
+      capeJkg,
+      cinJkg,
       stabilityGustFactor,
       stabilityWindFactor,
       thermalLabel,
@@ -1109,7 +1263,8 @@ export class PlanetaryTemperatureField {
       sector.highFactor,
       windSpeedMs,
       pwatMm,
-      diurnalIndex
+      diurnalIndex,
+      frontalLift
     );
 
     // Real temperature-driven coastal sea-breeze / land-breeze velocity (m/s) from local (T_land - T_sst)
@@ -1172,6 +1327,11 @@ export class PlanetaryTemperatureField {
       airSeaDeltaC,
       upwellingDropC,
       marineFogDensity,
+      fogKind,
+      lclMeters,
+      lclNorm,
+      capeJkg,
+      cinJkg,
       stabilityGustFactor,
       stabilityWindFactor,
       seaBreezeE,
@@ -1184,7 +1344,7 @@ export class PlanetaryTemperatureField {
    * Rebuilds the live 128x64 equirectangular RGBA8 thermal & sea-fog texture:
    *   R = normalized SST (sstC + 2) / 34
    *   G = normalized Air Temp (airTempC + 10) / 48
-   *   B = marineFogDensity [0..1]
+   *   B = marineFogDensity [0..1] (Advection Sea Fog + Arctic Sea Smoke + Radiation Fog)
    *   A = normalized atmospheric instability clamp(0.5 - airSeaDeltaC / 14, 0, 1)
    */
   private rebuildThermalTexture(
@@ -1196,6 +1356,7 @@ export class PlanetaryTemperatureField {
   ): void {
     const count = this.texWidth * this.texHeight;
     const data = this.thermalData;
+    const lclGrid = this.lclNormGrid;
     const weatherData = pressure && pressure.texWidth === this.texWidth && pressure.texHeight === this.texHeight
       ? pressure.weatherData
       : null;
@@ -1264,7 +1425,7 @@ export class PlanetaryTemperatureField {
         false
       );
 
-      const { airSeaDeltaC, marineFogDensity } = this.computeMoistureFogAndStability(
+      const { airSeaDeltaC, marineFogDensity, lclNorm } = this.computeMoistureFogAndStability(
         tmpDir,
         simTimeSec,
         isLand,
@@ -1278,8 +1439,11 @@ export class PlanetaryTemperatureField {
         sector.highFactor,
         windSpeedMs,
         pwatMm,
-        diurnalIndex
+        diurnalIndex,
+        sector.coldSector * 0.8
       );
+
+      lclGrid[idx] = lclNorm;
 
       const rNorm = clamp((sstC + 2.0) / 34.0, 0, 1);
       const gNorm = clamp((airTempC + 10.0) / 48.0, 0, 1);

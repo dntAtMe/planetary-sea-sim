@@ -1019,8 +1019,10 @@ export class NauticalHud {
         ? ' · FOG'
         : '';
     this.els['tele-temp'].textContent = `${localTh.airTempC.toFixed(1)}° / ${localTh.sstC.toFixed(1)}°C${phaseTag}`;
-    const capeStr = localWx.cape > 0.32 ? ` · CAPE ${Math.round(localWx.cape * 2800)}` : '';
-    this.els['val-wx-regime'].textContent = `${localWx.regimeLabel}${capeStr}`;
+    const capeDisp = Math.round(Math.max(localTh.capeJkg, localWx.cape * 2400));
+    const capeStr = capeDisp >= 450 ? ` · CAPE ${capeDisp}` : '';
+    const genusTag = localWx.dominantCloudGenus !== 'Clear' ? ` [${localWx.dominantCloudGenus}]` : '';
+    this.els['val-wx-regime'].textContent = `${localWx.regimeLabel}${genusTag}${capeStr}`;
 
     this.els['val-time'].textContent = timeStr;
     if (!this.timeSliderActive) {
@@ -1036,11 +1038,12 @@ export class NauticalHud {
     const dSign = localTh.airSeaDeltaC >= 0 ? '+' : '';
     const shortThermal = localTh.thermalLabel
       .replace('Advection Sea Fog', 'Sea Fog')
+      .replace('Arctic Sea Smoke', 'Sea Smoke')
       .replace('Unstable Convective', 'Convective')
       .replace('Thermal Inversion', 'Inversion')
       .replace('Cold Upwelling', 'Upwelling');
     this.els['val-thermal'].textContent = `${shortThermal} (${dSign}${localTh.airSeaDeltaC.toFixed(1)}°)`;
-    this.els['val-pwat'].textContent = `${Math.round(localMoist.pwatMm)}mm · ${localMoist.rainAccumMm.toFixed(0)}mm/24h`;
+    this.els['val-pwat'].textContent = `${Math.round(localMoist.pwatMm)}mm · LCL ${Math.round(localTh.lclMeters)}m`;
     const surgeTotal = localSl.baroSurgeM + localSl.windSetupM;
     const shortSlRegime = localSl.regimeLabel
       .replace('Flood Tide', 'Flood')
@@ -1053,7 +1056,7 @@ export class NauticalHud {
         : shortSlRegime;
     this.els['val-sealevel'].textContent = `${slSign}${localSl.seaLevelM.toFixed(2)}m · ${slDetail}`;
     this.els['chart-storm-counts'].textContent = `${counts.extratropical}L · ${counts.tropical}🌀 · ${counts.cells}⚡`;
-    this.els['val-clouds'].textContent = `${Math.round(localWx.cloudCoverage * 100)}% local`;
+    this.els['val-clouds'].textContent = `${Math.round(localWx.cloudCoverage * 100)}% · ${localWx.dominantCloudGenus}`;
     this.els['val-haze'].textContent = `${Math.round(this.sim.config.haze * 100)}%`;
     this.compassArrowEl.style.transform = `rotate(${wind.fromDeg.toFixed(1)}deg)`;
 
