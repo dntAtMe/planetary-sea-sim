@@ -149,8 +149,8 @@ export class OceanWaveEngine {
    */
   private initFixedSpectralBins(): void {
     const rng = mulberry32(20260521);
-    const omegaMin = 0.55; // ~11.4s period, ~203m storm swell wavelength
-    const omegaMax = 2.48; // ~2.53s period, ~10m wind chop wavelength
+    const omegaMin = 0.48; // ~13.1s period, ~267m big ocean storm rollers
+    const omegaMax = 3.25; // ~1.93s period, ~5.8m steep messy wind chop!
     const bandEdges: number[] = [];
     for (let b = 0; b <= FREQ_BANDS; b++) {
       const t = b / FREQ_BANDS;
@@ -164,8 +164,8 @@ export class OceanWaveEngine {
 
       for (let s = 0; s < DIR_SECTORS; s++) {
         const baseAz = (s / DIR_SECTORS) * TWO_PI + bandAzOffset;
-        const azJitter = (rng() - 0.5) * (10.0 * DEG2RAD);
-        const omegaJitter = 0.96 + rng() * 0.08;
+        const azJitter = (rng() - 0.5) * (20.0 * DEG2RAD);
+        const omegaJitter = 0.93 + rng() * 0.14;
         this.bins.push({
           bandIdx: b,
           sectorIdx: s,
@@ -174,7 +174,7 @@ export class OceanWaveEngine {
           omegaHi: bandEdges[b + 1],
           dOmega,
           azimuthToRad: ((baseAz + azJitter) % TWO_PI + TWO_PI) % TWO_PI,
-          energyJitter: 0.86 + rng() * 0.28,
+          energyJitter: 0.64 + rng() * 0.76,
           phaseInit: rng() * TWO_PI,
           kind: b <= 1 ? 1 : 0,
         });
@@ -268,14 +268,18 @@ export class OceanWaveEngine {
     const omegaP = clamp(Math.max(pmFloor, rawOmegaP), 0.56, 2.38);
     const gamma = 3.55 - 0.55 * fetchNorm;
 
-    const stormBoost = 1.0 + 0.24 * smoothstep(11.5, 25.0, clampedU);
+    const stormBoost =
+      1.0 +
+      0.38 * smoothstep(9.0, 22.0, clampedU) +
+      0.32 * smoothstep(19.0, 34.0, clampedU);
+    const stormConfusion = smoothstep(8.0, 22.0, clampedU);
     const calmDamp = smoothstep(0.5, 2.8, clampedU);
     const energyGain = (0.04 + 0.96 * calmDamp) * (0.04 + 0.96 * calmDamp) * stormBoost * stormBoost;
 
     const swellPresence = smoothstep(5000, 55000, clampedFetch) * smoothstep(4.0, 20.0, depthM);
     const swellToRad = windToRad - 22 * DEG2RAD;
     const swellU = Math.max(2.0, clampedU * 0.58);
-    const omegaPS = clamp((0.76 * G) / Math.max(swellU, 3.8), 0.54, 1.25);
+    const omegaPS = clamp((0.76 * G) / Math.max(swellU, 3.8), 0.50, 1.25);
 
     // Query 2-band dispersive great-circle distant groundswell from SphericalSwellGrid!
     const propagatedSwell = this.swellGrid ? this.swellGrid.sampleAtDir(focusDir) : null;
@@ -291,12 +295,13 @@ export class OceanWaveEngine {
       const subD = (wHi - wLo) / 5.0;
 
       // Mitsuyasu / Hasselmann frequency-dependent directional spreading:
-      // Narrowest right at spectral peak omegaP, broader at high-frequency wind chop!
+      // Narrowest at spectral peak omegaP, wide & short-crested messy chop at high frequencies & in storms!
       const ratioP = wMid / Math.max(0.35, omegaP);
-      const mitsuyasuS =
+      const baseSpreadS =
         ratioP <= 1.0
-          ? clamp(4.8 * Math.pow(ratioP, 2.4), 1.4, 5.2)
-          : clamp(4.8 * Math.pow(ratioP, -1.65), 1.15, 5.2);
+          ? clamp(4.2 * Math.pow(ratioP, 2.2), 1.15, 4.6)
+          : clamp(4.2 * Math.pow(ratioP, -1.75), 0.80, 4.6);
+      const mitsuyasuS = Math.max(0.75, baseSpreadS * (1.0 - stormConfusion * 0.28));
 
       let sumW = 0;
       let sumSwellW = 0;
@@ -306,12 +311,14 @@ export class OceanWaveEngine {
       for (let s = 0; s < DIR_SECTORS; s++) {
         const bin = this.bins[firstIdx + s];
         const cosW = Math.cos(bin.azimuthToRad - windToRad);
-        const dW = cosW > 0 ? Math.pow(cosW, mitsuyasuS) : 0.0;
+        // Add subtle storm cross-chop confusion at +-45..85 deg in rough/stormy seas (messy short-crested pyramids!)
+        const crossChop = b >= 3 ? stormConfusion * 0.14 * Math.pow(Math.max(0, 1.0 - Math.abs(cosW)), 1.4) : 0.0;
+        const dW = (cosW > 0 ? Math.pow(cosW, mitsuyasuS) : 0.0) + crossChop;
         wDirWeights[s] = dW;
         sumW += dW;
 
         const cosS = Math.cos(bin.azimuthToRad - swellToRad);
-        const dS = cosS > 0 ? Math.pow(cosS, 4.5) : 0.0;
+        const dS = cosS > 0 ? Math.pow(cosS, 4.2) : 0.0;
         sDirWeights[s] = dS;
         sumSwellW += dS;
       }
@@ -323,8 +330,10 @@ export class OceanWaveEngine {
         intWind += this.jonswapDensity(wq, omegaP, alpha, gamma, depthM) * subD;
         intSwell += this.jonswapDensity(wq, omegaPS, 0.011, 2.2, depthM) * subD;
       }
-      const sWindBand = intWind * energyGain;
-      const sSwellBand = intSwell * 0.20 * swellPresence * calmDamp;
+      // Boost short choppy wind-sea bands (b >= 4) so crisp messy wavelets visibly ride big storm rollers
+      const chopTailBoost = b >= 4 ? 1.0 + (0.35 + 0.55 * stormConfusion) * (b === 5 ? 1.35 : 0.85) : 1.0;
+      const sWindBand = intWind * energyGain * chopTailBoost;
+      const sSwellBand = intSwell * 0.22 * swellPresence * calmDamp;
 
       for (let s = 0; s < DIR_SECTORS; s++) {
         const idx = firstIdx + s;
@@ -345,7 +354,7 @@ export class OceanWaveEngine {
               sectorE += bandArr[gs] * Math.pow(cAlign, 4.0);
             }
           }
-          ePropagated = sectorE * 0.44 * propDepthFade * this.tmaPhi(wMid, depthM);
+          ePropagated = sectorE * 0.48 * propDepthFade * this.tmaPhi(wMid, depthM);
         }
 
         targets[idx] = (eWind + Math.max(eLocalSwell, ePropagated)) * bin.energyJitter;
@@ -514,6 +523,8 @@ export class OceanWaveEngine {
     let vecWindE = 0, vecWindN = 0;
     let vecSwellE = 0, vecSwellN = 0;
     let totalSteepnessSum = 0;
+    let totalSteepnessSq = 0;
+    const windSteepBoost = 1.0 + 0.24 * smoothstep(8.0, 22.0, this.effWindMs);
 
     for (let i = 0; i < WAVE_COUNT; i++) {
       const bin = this.bins[i];
@@ -544,9 +555,14 @@ export class OceanWaveEngine {
       comp.amplitude = amp;
       comp.kind = dynKind;
 
-      const baseQ = (dynKind === 0 ? 0.68 : 0.44) * shallowSteepBoost;
+      // Higher trochoidal steepness Q for wind-sea crests (capped per component so no single wave loops!)
+      const rawQ = (dynKind === 0 ? 1.18 * windSteepBoost : 0.64) * shallowSteepBoost;
+      const maxSingleQ = k * amp > 1e-4 ? 0.55 / (k * amp) : rawQ;
+      const baseQ = Math.min(rawQ, maxSingleQ, 1.48);
       comp.steepness = baseQ;
-      totalSteepnessSum += k * amp * baseQ;
+      const kaq = k * amp * baseQ;
+      totalSteepnessSum += kaq;
+      totalSteepnessSq += kaq * kaq;
 
       if (dynKind === 0) {
         vecWindE += E * dE;
@@ -561,9 +577,13 @@ export class OceanWaveEngine {
       }
     }
 
-    const maxSafeBudget = 0.84;
-    if (totalSteepnessSum > maxSafeBudget) {
-      const scaleQ = maxSafeBudget / totalSteepnessSum;
+    // RMS-aware Gerstner budget: uncorrelated 48 spectral bins rarely align simultaneously;
+    // capping RMS <= 0.48 & arithmetic sum <= 4.2 keeps sharp realistic crests & breaking Jacobians without loops!
+    const rmsSteep = Math.sqrt(totalSteepnessSq);
+    let scaleQ = 1.0;
+    if (rmsSteep > 0.48) scaleQ = Math.min(scaleQ, 0.48 / rmsSteep);
+    if (totalSteepnessSum > 4.2) scaleQ = Math.min(scaleQ, 4.2 / totalSteepnessSum);
+    if (scaleQ < 1.0) {
       for (let i = 0; i < WAVE_COUNT; i++) this.components[i].steepness *= scaleQ;
     }
 
@@ -803,8 +823,14 @@ export class OceanWaveEngine {
       const s = Math.sin(theta);
       const c = Math.cos(theta);
 
+      // 2nd-Order Stokes crest sharpening + subtle leeward wind-wave asymmetry (sharper peaks, flatter troughs, zero loops!)
+      const stokes2 = Math.min(0.32 * k * amp, 0.22) * amp;
+      const theta2 = 2.0 * theta - 0.36;
+      const s2 = Math.sin(theta2);
+      const c2 = Math.cos(theta2);
+
       const qa = Q * amp;
-      dispH += amp * c;
+      dispH += amp * c + stokes2 * c2;
       dispTX -= tx * qa * s;
       dispTY -= ty * qa * s;
       dispTZ -= tz * qa * s;
@@ -813,7 +839,7 @@ export class OceanWaveEngine {
       const kdEff = Math.max(0.24, k * dSafe);
       const cothKd = kdEff > 4.0 ? 1.0 : clamp(1.0 / Math.tanh(kdEff), 1.0, 3.2);
       const orbH = amp * omega * cothKd * c;
-      orbUp += amp * omega * s;
+      orbUp += amp * omega * s + 2.0 * stokes2 * omega * s2;
       orbTX += tx * orbH;
       orbTY += ty * orbH;
       orbTZ += tz * orbH;
@@ -830,8 +856,8 @@ export class OceanWaveEngine {
       stokesY += ty * stokesMag;
       stokesZ += tz * stokesMag;
 
-      const comp = k * qa * c;
-      const trochoidSlope = (k * amp * s) / Math.max(0.42, 1.0 - comp);
+      const comp = k * qa * c + 1.35 * k * stokes2 * c2;
+      const trochoidSlope = (k * amp * s + 2.0 * k * stokes2 * s2) / Math.max(0.42, 1.0 - comp);
       slopeX += tx * trochoidSlope;
       slopeY += ty * trochoidSlope;
       slopeZ += tz * trochoidSlope;

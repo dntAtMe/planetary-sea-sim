@@ -80,9 +80,9 @@ export function generateOceanTextures(): OceanTexturePack {
         const c = cx * cyp - sx * syp;
         const s = sx * cyp + cx * syp;
 
-        // Subtle trochoidal sharpening (cos + 0.18*cos(2*theta))
-        const hVal = amp * (c + 0.16 * (2 * c * c - 1));
-        const dScale = -amp * (s + 0.32 * (2 * s * c));
+        // Sharp trochoidal wavelet ridges (peaked crests, broader troughs for messy chop!)
+        const hVal = amp * (c + 0.22 * (2 * c * c - 1));
+        const dScale = -amp * (s + 0.44 * (2 * s * c));
 
         const idx = row + x;
         heightBuf[idx] += hVal;
@@ -92,19 +92,19 @@ export function generateOceanTextures(): OceanTexturePack {
     }
   }
 
-  // Normalize heights & pack crisp tangent-space normal map (R=nx, G=ny, B=nz, A=height)
+  // Normalize heights & pack crisp tangent-space normal map using RMS slope (prevents 1 outlier peak from flattening chop!)
   let minH = 1e9;
   let maxH = -1e9;
-  let maxSlope = 0.001;
+  let slopeSqSum = 0;
   for (let i = 0; i < N * N; i++) {
     if (heightBuf[i] < minH) minH = heightBuf[i];
     if (heightBuf[i] > maxH) maxH = heightBuf[i];
-    const s = Math.hypot(dxBuf[i], dyBuf[i]);
-    if (s > maxSlope) maxSlope = s;
+    slopeSqSum += dxBuf[i] * dxBuf[i] + dyBuf[i] * dyBuf[i];
   }
 
   const normalData = new Uint8Array(N * N * 4);
-  const slopeGain = 1.65 / maxSlope;
+  const rmsSlope = Math.sqrt(slopeSqSum / (N * N)) + 1e-5;
+  const slopeGain = 0.72 / rmsSlope;
   const invSpanH = 1.0 / (maxH - minH + 1e-5);
 
   for (let i = 0; i < N * N; i++) {

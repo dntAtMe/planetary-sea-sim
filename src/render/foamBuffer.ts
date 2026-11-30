@@ -317,10 +317,11 @@ const FOAM_FRAGMENT_SHADER = /* glsl */ `
     }
 
     // =========================================================================
-    // 6. Breaking Wave-Crest Whitecap Injection (Stormy Seas > 6 m/s)
+    // 6. Breaking Wave-Crest Whitecap Injection (Beaufort 4+ > 4.8 m/s)
     // =========================================================================
-    if (uWindSpeedMs > 6.0 && uFocusWaveHs > 0.20) {
-      float stormEnable = smoothstep(6.0, 15.5, uWindSpeedMs);
+    if (uWindSpeedMs > 4.8 && uFocusWaveHs > 0.16) {
+      float stormEnable = smoothstep(4.8, 13.5, uWindSpeedMs);
+      float galeBoost = 1.0 + 0.55 * smoothstep(12.0, 22.0, uWindSpeedMs);
       float comp = 0.0;
       float waveH = 0.0;
 
@@ -334,29 +335,31 @@ const FOAM_FRAGMENT_SHADER = /* glsl */ `
         float Q = wb.y;
         float theta = k * (wa.x * mPos.x + wa.y * mPos.y) + phase;
         float c = cos(theta);
-        waveH += amp * c;
-        comp += k * Q * amp * c;
+        float stokes2 = min(0.32 * k * amp, 0.22) * amp;
+        float c2 = cos(2.0 * theta - 0.36);
+        waveH += amp * c + stokes2 * c2;
+        comp += k * Q * amp * c + 1.35 * k * stokes2 * c2;
       }
 
-      float jacobian = clamp(1.0 - comp * uWaveCompBoost, 0.08, 2.0);
-      float crestFold = smoothstep(0.84, 0.22, jacobian);
+      float jacobian = clamp(1.0 - comp * uWaveCompBoost, 0.06, 2.0);
+      float crestFold = smoothstep(0.86, 0.18, jacobian);
+      float crestElev = smoothstep(0.10 * uFocusWaveHs, 0.44 * uFocusWaveHs, waveH);
+      float breakDrive = max(crestFold, crestElev * smoothstep(0.92, 0.44, jacobian) * 0.92);
 
-      if (crestFold > 0.45) {
-        // Require positive wave crest elevation so troughs never inject false whitecaps
-        float crestElev = smoothstep(0.08 * uFocusWaveHs, 0.42 * uFocusWaveHs, waveH);
-        float breakIntensity = smoothstep(0.45, 0.84, crestFold) * crestElev * stormEnable;
+      if (breakDrive > 0.18 && crestElev > 0.05) {
+        float breakIntensity = smoothstep(0.18, 0.72, breakDrive) * crestElev * stormEnable * galeBoost;
 
-        // Organic wind-aligned wave-group breakup for realistic whitecap patches & Langmuir seeding
-        vec2 langCoord = vec2(dot(worldPosM, wDir) * 0.032, dot(worldPosM, wPerp) * 0.095);
-        float langPatch = smoothstep(0.28, 0.78, fbm2(langCoord - vec2(uTime * 0.04, 0.0)));
-        float whitecapMask = breakIntensity * (0.45 + 0.75 * langPatch) * (0.50 + 0.65 * frothyTex);
+        // Organic wind-aligned wave-group breakup for realistic messy whitecap patches & Langmuir seeding
+        vec2 langCoord = vec2(dot(worldPosM, wDir) * 0.036, dot(worldPosM, wPerp) * 0.105);
+        float langPatch = smoothstep(0.22, 0.76, fbm2(langCoord - vec2(uTime * 0.045, 0.0)));
+        float whitecapMask = breakIntensity * (0.38 + 0.85 * langPatch) * (0.45 + 0.75 * frothyTex);
 
-        float wcFresh = clamp(whitecapMask * 0.96, 0.0, 1.0);
-        float wcPersist = clamp(whitecapMask * 0.82, 0.0, 1.0);
+        float wcFresh = clamp(whitecapMask * 1.05, 0.0, 1.0);
+        float wcPersist = clamp(whitecapMask * 0.92, 0.0, 1.0);
 
-        foamR = approachStamp(foamR, wcFresh, 8.5, uDt);
-        foamG = approachStamp(foamG, wcPersist, 5.5, uDt);
-        foamB = approachStamp(foamB, clamp(whitecapMask * 0.44, 0.0, 1.0), 6.0, uDt);
+        foamR = approachStamp(foamR, wcFresh, 10.5, uDt);
+        foamG = approachStamp(foamG, wcPersist, 6.8, uDt);
+        foamB = approachStamp(foamB, clamp(whitecapMask * 0.60, 0.0, 1.0), 7.5, uDt);
       }
     }
 

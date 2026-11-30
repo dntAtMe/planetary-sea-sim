@@ -252,12 +252,18 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
         float s = sin(theta);
         float c = cos(theta);
 
+        // 2nd-Order Stokes crest sharpening + subtle leeward wind-wave asymmetry (1:1 with CPU!)
+        float stokes2 = min(0.32 * k * amp, 0.22) * amp;
+        float theta2 = 2.0 * theta - 0.36;
+        float s2 = sin(theta2);
+        float c2 = cos(theta2);
+
         float qa = Q * amp;
-        dispH += amp * c;
+        dispH += amp * c + stokes2 * c2;
         dispT -= tVec * (qa * s);
 
-        float comp = k * qa * c;
-        float trochoidSlope = (k * amp * s) / max(0.42, 1.0 - comp);
+        float comp = k * qa * c + 1.35 * k * stokes2 * c2;
+        float trochoidSlope = (k * amp * s + 2.0 * k * stokes2 * s2) / max(0.42, 1.0 - comp);
         slope += tVec * trochoidSlope;
         compression += comp;
       }
@@ -545,30 +551,40 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     float troughSlickMod = mix(0.36, 1.12, crestExposure * windwardFace);
 
     // =========================================================================
-    // 1. 3-Cascade Mipmapped Normals + "Rain Killing the Chop" Capillary Damping!
+    // 1. 4-Cascade Mipmapped Choppy Normals + "Rain Killing the Chop" Capillary Damping!
     // =========================================================================
-    vec2 uv1 = warpedSeaCoord * (1.0 / 41.0) - uCascadeOff1;
+    vec2 uv1 = warpedSeaCoord * (1.0 / 34.0) - uCascadeOff1;
     mat2 rot2 = mat2(0.883, -0.469, 0.469, 0.883);
-    vec2 uv2 = (rot2 * warpedSeaCoord) * (1.0 / 13.7) - (rot2 * uCascadeOff2);
+    vec2 uv2 = (rot2 * warpedSeaCoord) * (1.0 / 11.2) - (rot2 * uCascadeOff2);
     mat2 rot3 = mat2(0.799, 0.602, -0.602, 0.799);
-    vec2 uv3 = (rot3 * seaCoord) * (1.0 / 3.9) - (rot3 * uCascadeOff3);
+    vec2 uv3 = (rot3 * seaCoord) * (1.0 / 3.4) - (rot3 * uCascadeOff3);
+    mat2 rot4 = mat2(0.423, -0.906, 0.906, 0.423);
+    vec2 uv4 = (rot4 * seaCoord) * (1.0 / 1.55) - (rot4 * uCascadeOff3 * 1.45);
 
     vec4 s1 = texture2D(uNormalMap, uv1);
     vec4 s2 = texture2D(uNormalMap, uv2);
     vec4 s3 = texture2D(uNormalMap, uv3);
+    vec4 s4 = texture2D(uNormalMap, uv4);
 
     vec2 g1 = (s1.xy * 2.0 - 1.0);
     mat2 invRot2 = mat2(0.883, 0.469, -0.469, 0.883);
     mat2 invRot3 = mat2(0.799, -0.602, 0.602, 0.799);
+    mat2 invRot4 = mat2(0.423, 0.906, -0.906, 0.423);
     vec2 g2 = invRot2 * (s2.xy * 2.0 - 1.0);
     vec2 g3 = invRot3 * (s3.xy * 2.0 - 1.0);
+    vec2 g4 = invRot4 * (s4.xy * 2.0 - 1.0);
 
-    float nearW = (1.0 / (1.0 + dist * 0.009)) * (1.0 - orbitBlend);
-    float midW  = (1.0 / (1.0 + dist * 0.0016)) * (1.0 - orbitBlend);
-    float windNormGain = smoothstep(0.4, 3.0, localWindMs)
-                       * (0.24 + 0.54 * windFactor)
-                       * (0.68 + 0.50 * gustPatch)
-                       * (0.76 + 0.38 * waveGroupMask);
+    float microW = (1.0 / (1.0 + dist * 0.024)) * (1.0 - orbitBlend);
+    float nearW  = (1.0 / (1.0 + dist * 0.0085)) * (1.0 - orbitBlend);
+    float midW   = (1.0 / (1.0 + dist * 0.0014)) * (1.0 - orbitBlend);
+    float stormChopGain = 1.0 + 0.55 * smoothstep(7.5, 20.0, localWindMs);
+    float crestRoughBoost = 1.0 + 0.35 * smoothstep(0.0, 1.4, vWaveHeight + (1.0 - vJacobian) * 1.2);
+    float windNormGain = smoothstep(0.35, 2.8, localWindMs)
+                       * (0.30 + 0.72 * windFactor)
+                       * stormChopGain
+                       * crestRoughBoost
+                       * (0.64 + 0.58 * gustPatch)
+                       * (0.72 + 0.44 * waveGroupMask);
 
     // Real marine effect: LIQUID rain flattens high-frequency capillary ripples ("rain killing the chop");
     // frozen snow falls gently without creating liquid raindrop splash craters!
@@ -578,8 +594,13 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
       ? (rainRingSlope(seaCoord, uTime) + rainRingSlope(seaCoord * 1.4 + 17.3, uTime * 1.15)) * rainKill * (1.0 - smoothstep(18.0, 55.0, dist))
       : vec2(0.0);
 
-    vec2 combinedSlope = (g1 * 0.36 * midW + g2 * 0.34 * midW * (0.6 + 0.4 * troughSlickMod) * mix(1.0, 0.72, rainKill) + g3 * 0.34 * nearW * troughSlickMod * capillaryDamp) * windNormGain + rainMicro;
-    float detailHeight = (s1.a * 0.5 + s2.a * 0.32 + s3.a * 0.18) - 0.5;
+    vec2 combinedSlope = (
+      g1 * 0.46 * midW
+      + g2 * 0.44 * midW * (0.62 + 0.42 * troughSlickMod) * mix(1.0, 0.74, rainKill)
+      + g3 * 0.42 * nearW * troughSlickMod * capillaryDamp
+      + g4 * 0.32 * microW * troughSlickMod * capillaryDamp
+    ) * windNormGain + rainMicro;
+    float detailHeight = (s1.a * 0.44 + s2.a * 0.30 + s3.a * 0.16 + s4.a * 0.10) - 0.5;
 
     // Geometric Kelvin V-wake & bow-wave normal relief around the moving yacht (catches real sun glints!)
     vec3 kelvinSlope3D = vec3(0.0);
@@ -796,27 +817,57 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
         color += vec3(0.04, 0.11, 0.13) * persistentWakeTurb * (0.35 + 0.65 * daylight) * (1.0 - orbitBlend);
       }
 
-      float windFoamEnable = smoothstep(4.5, 16.5, localWindMs) * (0.55 + 0.65 * waveGroupMask);
-      float crestFold = smoothstep(0.84, 0.22, vJacobian);
-      float slopeEnergy = smoothstep(0.055, 0.26, 1.0 - dot(vWorldNormal, U));
-      float crestElev = smoothstep(0.40, 2.05, vWaveHeight + detailHeight * 0.85);
-      float breakSignal = max(crestFold * 1.04, slopeEnergy * crestElev * 1.48) * smoothstep(-0.35, 0.55, vWaveHeight);
+      // Realistic Beaufort-Scaled Breaking White Tops, Spilling Leeward Crests & Spindrift Streaks:
+      // Starts scattered white horses ~9-11 kt (4.5 m/s), builds into thick frothy crests & leeward spills in gales/storms!
+      float windFoamEnable = smoothstep(3.8, 13.5, localWindMs) * (0.62 + 0.68 * waveGroupMask);
+      float galeFoamBoost = 1.0 + 0.75 * smoothstep(11.0, 22.0, localWindMs);
+      float hsNorm = max(0.35, uSignificantHs);
+      float relCrest = (vWaveHeight + detailHeight * (0.55 + 0.45 * windFactor)) / hsNorm;
+      float crestFold = smoothstep(0.90, 0.20, vJacobian);
+      float slopeEnergy = smoothstep(0.032, 0.19, 1.0 - dot(vWorldNormal, U));
+      float chopPeak = smoothstep(0.20, 0.92, relCrest);
+      // Leeward face spilling (downwind side of wave crest tumbles into messy lacy whitewater!)
+      float leeFace = smoothstep(-0.18, 0.45, dot(vWorldNormal, wDir));
+      float spillSignal = chopPeak * (0.42 + 0.58 * leeFace) * (0.50 + 0.85 * slopeEnergy);
 
-      float denseCore = smoothstep(0.54, 0.84, breakSignal * 0.96 + foamBody * 0.42) * windFoamEnable;
-      float lacySkirt = smoothstep(0.46, 0.80, breakSignal * 0.74 + foamLace * 0.50) * foamLace * windFoamEnable * 0.62;
-      float whitecap = max(denseCore, lacySkirt);
+      // Irregular multi-scale breakup so whitecaps are ragged, patchy & uneven (never uniform stripes!)
+      float patchBreak = smoothstep(0.18, 0.78, fCoarse.r * 0.58 + fFine.r * 0.42 + (gustPatch - 0.5) * 0.35);
+      float breakSignal = max(crestFold * 1.18, max(spillSignal * 1.25, slopeEnergy * chopPeak * 1.65))
+                        * smoothstep(-0.12 * hsNorm, 0.36 * hsNorm, vWaveHeight + detailHeight * 0.65)
+                        * galeFoamBoost;
 
-      // Wind-Aligned Anisotropic Langmuir Circulation Windrows (convergent foam streaks parallel to wDir!)
-      float langmuirEnable = smoothstep(8.5, 20.5, localWindMs);
+      float denseCore = smoothstep(0.34, 0.74, breakSignal * 0.92 + foamBody * 0.36 + foamBubbles * 0.14)
+                      * (0.48 + 0.52 * patchBreak) * windFoamEnable;
+      float lacySkirt = smoothstep(0.24, 0.68, breakSignal * 0.82 + foamLace * 0.46)
+                      * (0.45 + 0.55 * foamLace) * (0.55 + 0.45 * leeFace) * windFoamEnable * 0.78;
+      float whitecap = clamp(max(denseCore, lacySkirt), 0.0, 1.0);
+
+      // Wind-Aligned Anisotropic Langmuir Circulation Windrows + Storm Spindrift Blowing Off Crests!
+      float langmuirEnable = smoothstep(7.2, 18.5, localWindMs);
       vec2 w2D = normalize(vec2(dot(wDir, uFocusEast), dot(wDir, uFocusNorth)) + vec2(0.0001, 0.0));
       vec2 wCross = vec2(-w2D.y, w2D.x);
       float alongW = dot(warpedSeaCoord, w2D);
       float crossW = dot(warpedSeaCoord, wCross);
-      vec2 streakUV = vec2(alongW * (1.0 / 128.0) - uTime * 0.025, crossW * (1.0 / 26.0));
+      vec2 streakUV = vec2(alongW * (1.0 / 98.0) - uTime * 0.032, crossW * (1.0 / 20.0));
       float streakCell = texture2D(uFoamMap, streakUV).g;
-      float streakWave = 0.5 + 0.5 * sin(crossW * 0.34 + noise3(vec3(alongW * 0.015, crossW * 0.05, uTime * 0.02)) * 3.8);
-      float streakCluster = smoothstep(0.34, 0.78, waveGroupMask * 0.55 + gustPatch * 0.45 + streakWave * 0.32);
-      float streakMask = smoothstep(0.60, 0.90, streakCell * 0.68 + foamLace * 0.36 + streakWave * 0.14) * streakCluster * langmuirEnable * 0.42;
+      float streakWave = 0.5 + 0.5 * sin(crossW * 0.38 + noise3(vec3(alongW * 0.018, crossW * 0.055, uTime * 0.025)) * 4.2);
+      float streakCluster = smoothstep(0.28, 0.76, waveGroupMask * 0.52 + gustPatch * 0.48 + streakWave * 0.34);
+      float streakMask = smoothstep(0.50, 0.86, streakCell * 0.66 + foamLace * 0.38 + streakWave * 0.16)
+                       * streakCluster * langmuirEnable * (0.46 + 0.34 * smoothstep(14.0, 24.0, localWindMs));
+
+      // Gale/Storm spindrift streaks torn downwind from high peaks (> 18 kt / 9.2 m/s)
+      float spindriftEnable = smoothstep(9.2, 21.0, localWindMs);
+      vec2 spinUV = vec2(alongW * (1.0 / 44.0) - uTime * 0.095, crossW * (1.0 / 8.5));
+      float spinTex = texture2D(uFoamMap, spinUV).b;
+      float spindrift = smoothstep(0.32, 0.82, spinTex * 0.75 + foamBubbles * 0.35)
+                      * smoothstep(0.18, 0.88, relCrest) * spindriftEnable * (0.42 + 0.58 * gustPatch) * 0.68;
+
+      // Aerated Subsurface Micro-Bubble Turquoise Glow right beneath breaking whitecaps & storm foam!
+      float bubbleCloud = clamp(max(whitecap * 0.92, max(persistentLingering * 0.85, spindrift * 0.65)), 0.0, 1.0);
+      if (bubbleCloud > 0.02) {
+        vec3 aeratedJade = vec3(0.06, 0.24, 0.24) * (0.28 + 0.72 * daylight) * (0.65 + 0.35 * cloudShadow);
+        color += aeratedJade * bubbleCloud * (1.0 - whitecap * 0.65) * (1.0 - orbitBlend);
+      }
 
       // Refracted shoreline surf + TRUE H/d > 0.78 Plunging Breaker + Pixel-Exact Seawall/Beach Contact Foam!
       float shoreZone = (1.0 - smoothstep(0.0, 12.0, depthM)) * smoothstep(-55.0, 6.0, vCoastSdf);
@@ -863,20 +914,22 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
       float buoyFoam = exp(-pow((buoyDist - 1.65) / 0.75, 2.0)) * (0.45 + 0.55 * foamBubbles) * 0.72;
 
       float combinedFoam = max(
-        max(max(whitecap, streakMask), max(persistentFresh, persistentLingering)),
+        max(max(whitecap, max(streakMask, spindrift)), max(persistentFresh, persistentLingering)),
         max(max(max(shoreFoam, contactFoam), plungeLipFoam), max(splashFoam, max(boatWake, buoyFoam)))
       );
-      float totalFoam = clamp(combinedFoam * (1.0 - orbitBlend), 0.0, 0.96);
-      totalFoam *= 1.0 - smoothstep(260.0, 1300.0, dist) * 0.62;
+      float totalFoam = clamp(combinedFoam * (1.0 - orbitBlend), 0.0, 0.97);
+      totalFoam *= 1.0 - smoothstep(280.0, 1400.0, dist) * 0.58;
 
-      float foamSun = 0.55 + 0.45 * NdotL;
-      // Lingering underwater bubble-carpet foam has a cool turquoise-white tint; fresh breaking crests are bright white!
-      vec3 freshFoamTint = vec3(0.90, 0.94, 0.97);
-      vec3 bubbleFoamTint = vec3(0.66, 0.84, 0.88);
-      float isFresh = clamp(max(max(whitecap, contactFoam), max(persistentFresh, plungeLipFoam)) / max(combinedFoam, 0.01), 0.0, 1.0);
+      // Frothy foam relief lighting (thick breaking whitecaps catch sun & sky contrast instead of looking flat!)
+      float foamBump = 0.86 + 0.26 * (foamBubbles * 0.6 + foamBody * 0.4);
+      float foamSun = (0.52 + 0.48 * NdotL) * foamBump;
+      // Lingering underwater bubble-carpet foam has a cool turquoise-white tint; fresh breaking crests are bright crisp white!
+      vec3 freshFoamTint = vec3(0.95, 0.98, 1.00);
+      vec3 bubbleFoamTint = vec3(0.64, 0.85, 0.89);
+      float isFresh = clamp(max(max(whitecap, max(spindrift, contactFoam)), max(persistentFresh, plungeLipFoam)) / max(combinedFoam, 0.01), 0.0, 1.0);
       vec3 foamAlbedo = mix(bubbleFoamTint, freshFoamTint, isFresh);
 
-      vec3 foamCol = foamAlbedo * (ambientSky * 0.95 + sunCol * (0.44 * foamSun * cloudShadow) + moonCol * 0.45 + vec3(0.06));
+      vec3 foamCol = foamAlbedo * (ambientSky * 0.98 + sunCol * (0.48 * foamSun * cloudShadow) + moonCol * 0.48 + vec3(0.07));
       color = mix(color, foamCol, totalFoam);
 
       // Soft millimeter shoreline feathering: eliminates razor-sharp Z-buffer clipping where water meets sand/rock/piers!
@@ -893,7 +946,7 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
 `;
 
 export function createOceanSystem(geoTexture: THREE.DataTexture, _sim: SeaSimulation): OceanSystem {
-  const geometry = buildFocusClusteredSphere(192, 168);
+  const geometry = buildFocusClusteredSphere(240, 210);
   const textures = generateOceanTextures();
 
   const waveAInit: THREE.Vector4[] = [];
