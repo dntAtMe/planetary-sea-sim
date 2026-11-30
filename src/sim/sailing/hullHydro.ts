@@ -433,7 +433,9 @@ export function computeHullHydrodynamics(input: HullHydroInput): HullHydroResult
   const rudderImmersion = 1.0 - ventFactor * 0.76;
   const rudStallAngle = (24.5 - ventFactor * 12.0) * DEG2RAD;
   const aeroStall = smoothstep(rudStallAngle * 0.85, rudStallAngle * 1.48, absAlphaRud);
-  const rudderStall = clamp(aeroStall * (1 - ventFactor * 0.32) + ventFactor * 0.68, 0, 1);
+  // Only report hydrodynamic rudder stall/broach when there is meaningful flow over the foil (avoids false broach alarms when stopped/drifting in irons)
+  const flowActive = smoothstep(0.55, 1.8, Math.abs(uRudFlow));
+  const rudderStall = clamp(aeroStall * flowActive * (1 - ventFactor * 0.32) + ventFactor * 0.68, 0, 1);
 
   const rudAr = spec.rudderAspectRatio;
   const rudSlope = (2 * Math.PI * rudAr) / (rudAr + 2.0);
