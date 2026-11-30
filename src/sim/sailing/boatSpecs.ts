@@ -32,6 +32,7 @@ export interface HullStation {
   y: number;
   z: number;
   area: number;
+  deadriseRad: number;
 }
 
 export interface BoatSpec {
@@ -75,12 +76,17 @@ export interface BoatSpec {
   jibAreaM2: number;
   jibCeX: number; // Forward of CLR (positive)
   jibCeZ: number;
+  gennakerAreaM2: number; // Asymmetric downwind spinnaker / gennaker
+  gennakerCeX: number;
+  gennakerCeZ: number;
   rigWindageAreaM2: number;
   hullWindageAreaM2: number;
 
-  // Hydrodynamics
+  // Hydrodynamics (Delft Systematic Yacht Hull Series parameters)
   wettedAreaM2: number;
   hullSpeedKnots: number;
+  dlr: number; // Displacement-Length Ratio (light racer ~85, offshore cruiser ~195)
+  bowDeadriseDeg: number; // Bow bottom deadrise angle (deg) controlling slamming pressure
   planingThresholdFroude: number;
   planingLiftFactor: number;
   keelAreaM2: number;
@@ -105,29 +111,38 @@ export interface BoatSpec {
 const DEG2RAD = Math.PI / 180;
 
 /**
- * Generates 10 symmetrically balanced buoyancy stations spanning bow to stern
- * and port/starboard, scaled to match the boat's waterplane area and
- * longitudinally balanced so LCF ≈ 0 in calm water.
+ * Generates 10 symmetrically balanced 3D buoyancy stations spanning bow to stern
+ * and port/starboard, scaled to match the boat's waterplane area with realistic
+ * keel/bilge/overhang vertical z offsets and sectional deadrise angles.
  */
-function buildHullStations(lwlM: number, beamM: number, totalWaterplaneM2: number): HullStation[] {
+function buildHullStations(
+  lwlM: number,
+  beamM: number,
+  totalWaterplaneM2: number,
+  bowDeadriseDeg: number
+): HullStation[] {
+  const bowDr = bowDeadriseDeg * DEG2RAD;
+  const midDr = (bowDeadriseDeg * 0.58) * DEG2RAD;
+  const aftDr = (bowDeadriseDeg * 0.36) * DEG2RAD;
+
   // Raw stations with weights chosen so sum(x * w) ≈ 0 and sum(y * w) = 0
-  const raw: Array<{ xf: number; yf: number; z: number; w: number }> = [
-    // Bow stem
-    { xf: 0.44, yf: 0.0, z: 0.0, w: 0.065 },
+  const raw: Array<{ xf: number; yf: number; z: number; w: number; dr: number }> = [
+    // Bow stem (slight overhang lift z=+0.05m -> emerges cleanly over crests & slams on re-entry)
+    { xf: 0.44, yf: 0.0, z: 0.05, w: 0.065, dr: bowDr },
     // Fore-quarters (port & starboard)
-    { xf: 0.22, yf: -0.28, z: 0.0, w: 0.115 },
-    { xf: 0.22, yf: 0.28, z: 0.0, w: 0.115 },
+    { xf: 0.22, yf: -0.28, z: 0.01, w: 0.115, dr: bowDr * 0.85 },
+    { xf: 0.22, yf: 0.28, z: 0.01, w: 0.115, dr: bowDr * 0.85 },
     // Midships (port & starboard)
-    { xf: 0.0, yf: -0.40, z: 0.0, w: 0.145 },
-    { xf: 0.0, yf: 0.40, z: 0.0, w: 0.145 },
-    // Mid-keel centerline station
-    { xf: 0.02, yf: 0.0, z: 0.0, w: 0.095 },
+    { xf: 0.0, yf: -0.40, z: -0.02, w: 0.145, dr: midDr },
+    { xf: 0.0, yf: 0.40, z: -0.02, w: 0.145, dr: midDr },
+    // Mid-keel centerline canoe station
+    { xf: 0.02, yf: 0.0, z: -0.08, w: 0.095, dr: midDr },
     // Aft-quarters (port & starboard)
-    { xf: -0.22, yf: -0.37, z: 0.0, w: 0.105 },
-    { xf: -0.22, yf: 0.37, z: 0.0, w: 0.105 },
+    { xf: -0.22, yf: -0.37, z: 0.0, w: 0.105, dr: aftDr },
+    { xf: -0.22, yf: 0.37, z: 0.0, w: 0.105, dr: aftDr },
     // Transom quarters (port & starboard)
-    { xf: -0.41, yf: -0.26, z: 0.0, w: 0.055 },
-    { xf: -0.41, yf: 0.26, z: 0.0, w: 0.055 },
+    { xf: -0.41, yf: -0.26, z: 0.03, w: 0.055, dr: aftDr * 0.8 },
+    { xf: -0.41, yf: 0.26, z: 0.03, w: 0.055, dr: aftDr * 0.8 },
   ];
 
   // Normalize weights and fine-balance longitudinal centroid to 0
@@ -142,6 +157,7 @@ function buildHullStations(lwlM: number, beamM: number, totalWaterplaneM2: numbe
     y: s.yf * beamM,
     z: s.z,
     area: (s.w / wSum) * totalWaterplaneM2,
+    deadriseRad: s.dr,
   }));
 }
 
@@ -151,7 +167,7 @@ export const BOAT_SPECS: Record<BoatClassId, BoatSpec> = {
     name: '7.5m Baltic Sport Skiff',
     shortName: 'Light Racer',
     description:
-      'Featherweight carbon-rigged 7.5m planing keelboat. Lightning acceleration in light air, lively heel in gusts, and breaks free to surf steep Baltic waves at 11–16+ kt.',
+      'Featherweight carbon-rigged 7.5m planing keelboat. Lightning acceleration in light air, lively heel in gusts, asymmetric A2 gennaker, and breaks free to surf steep Baltic waves at 12–17+ kt.',
 
     // Dimensions
     loaM: 7.5,
@@ -188,12 +204,17 @@ export const BOAT_SPECS: Record<BoatClassId, BoatSpec> = {
     jibAreaM2: 13.0,
     jibCeX: 1.65,
     jibCeZ: 4.0,
+    gennakerAreaM2: 44.0,
+    gennakerCeX: 2.35,
+    gennakerCeZ: 5.3,
     rigWindageAreaM2: 0.85,
     hullWindageAreaM2: 2.1,
 
-    // Hydrodynamics
+    // Hydrodynamics (DSYHS)
     wettedAreaM2: 13.4,
     hullSpeedKnots: 6.5,
+    dlr: 85,
+    bowDeadriseDeg: 26,
     planingThresholdFroude: 0.37,
     planingLiftFactor: 0.76,
     keelAreaM2: 1.48,
@@ -206,7 +227,7 @@ export const BOAT_SPECS: Record<BoatClassId, BoatSpec> = {
     rudderZ: -0.55,
     maxRudderRad: 36 * DEG2RAD,
     engineMaxThrustN: 1650,
-    hullStations: buildHullStations(7.1, 2.55, 12.2),
+    hullStations: buildHullStations(7.1, 2.55, 12.2, 26),
 
     // Visual palette metadata
     hullColorHex: 0x163c68,
@@ -220,7 +241,7 @@ export const BOAT_SPECS: Record<BoatClassId, BoatSpec> = {
     name: '11.4m Offshore Blue-Water Cruiser',
     shortName: 'Heavy Cruiser',
     description:
-      'Stiff 7.4-tonne Baltic offshore sloop with deep fin-and-skeg keel. Tracks like a train through steep chop, shrugs off sudden gusts, and boasts a 124° angle of vanishing stability.',
+      'Stiff 7.4-tonne Baltic offshore sloop with deep fin-and-skeg keel and cruising asymmetric gennaker. Slices cleanly through steep chop, shrugs off sudden gusts, and boasts a 124° AVS.',
 
     // Dimensions
     loaM: 11.4,
@@ -257,12 +278,17 @@ export const BOAT_SPECS: Record<BoatClassId, BoatSpec> = {
     jibAreaM2: 30.0,
     jibCeX: 2.45,
     jibCeZ: 5.4,
+    gennakerAreaM2: 78.0,
+    gennakerCeX: 3.65,
+    gennakerCeZ: 7.2,
     rigWindageAreaM2: 1.65,
     hullWindageAreaM2: 5.4,
 
-    // Hydrodynamics
+    // Hydrodynamics (DSYHS)
     wettedAreaM2: 30.2,
     hullSpeedKnots: 7.9,
+    dlr: 195,
+    bowDeadriseDeg: 38,
     planingThresholdFroude: 0.44,
     planingLiftFactor: 0.14,
     keelAreaM2: 3.25,
@@ -275,7 +301,7 @@ export const BOAT_SPECS: Record<BoatClassId, BoatSpec> = {
     rudderZ: -0.78,
     maxRudderRad: 35 * DEG2RAD,
     engineMaxThrustN: 5800,
-    hullStations: buildHullStations(10.2, 3.65, 26.8),
+    hullStations: buildHullStations(10.2, 3.65, 26.8, 38),
 
     // Visual palette metadata
     hullColorHex: 0x0f253f,

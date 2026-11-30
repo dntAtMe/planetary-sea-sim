@@ -53,6 +53,21 @@ export class StormAudioEngine {
   private rainBandpass: BiquadFilterNode | null = null;
   private rainGain: GainNode | null = null;
 
+  // Sailing acoustic layers (Hull water rush, Rigging hum, Sail luffing flutter)
+  private hullWashSource: AudioBufferSourceNode | null = null;
+  private hullWashBandpass: BiquadFilterNode | null = null;
+  private hullWashGain: GainNode | null = null;
+
+  private rigHumOsc: OscillatorNode | null = null;
+  private rigHumGain: GainNode | null = null;
+
+  private luffSource: AudioBufferSourceNode | null = null;
+  private luffBandpass: BiquadFilterNode | null = null;
+  private luffLfo: OscillatorNode | null = null;
+  private luffLfoGain: GainNode | null = null;
+  private luffGain: GainNode | null = null;
+  private lastSlamTriggerTime = -10;
+
   // Active one-shot thunder sources for clean teardown
   private readonly activeThunderSources = new Set<AudioBufferSourceNode>();
   private lastThunderAltAtten = 1.0;
@@ -112,7 +127,7 @@ export class StormAudioEngine {
   }
 
   /**
-   * Updates continuous marine soundscape layers and dispatches any newly queued thunder cues.
+   * Updates continuous marine & sailing soundscape layers and dispatches newly queued thunder/slam cues.
    */
   public update(
     windKnots: number,
@@ -121,7 +136,15 @@ export class StormAudioEngine {
     snowFraction: number,
     camAltM: number,
     timeScale: number,
-    thunderCues: readonly ThunderCue[] = []
+    thunderCues: readonly ThunderCue[] = [],
+    sailing?: {
+      speedKnots: number;
+      awsKnots: number;
+      luff: number;
+      isSurfing: boolean;
+      slamIntensity: number;
+      proximity: number; // 0..1 (1 = helm / close to yacht, 0 = far away)
+    }
   ): void {
     if (this.disposed || !this._enabled || !this.ctx || !this.masterGain) {
       return;
@@ -170,7 +193,6 @@ export class StormAudioEngine {
       if (this.waveLowpass && this.waveGain && this.waveLfo) {
         this.waveLowpass.frequency.setTargetAtTime(waveCutoff, now, 0.28);
         this.waveGain.gain.setTargetAtTime(waveLevel, now, 0.25);
-        // Larger swells roll slightly slower (~0.10..0.16 Hz)
         const swellHz = 0.16 - clamp(waveNorm, 0, 1) * 0.055;
         this.waveLfo.frequency.setTargetAtTime(swellHz, now, 0.5);
       }
@@ -193,8 +215,82 @@ export class StormAudioEngine {
         const cue = thunderCues[i];
         this.triggerThunder(cue.distM, cue.delaySec, cue.strength);
       }
+
+      // 5. Sailing Acoustics (Hull Water Rush, Rigging Shroud Hum, Sail Luffing & Bow-Slam Thud)
+      const prox = sailing ? clamp(sailing.proximity, 0, 1) * seaAtten : 0;
+      if (this.hullWashGain && this.hullWashBandpass) {
+        const spd = sailing ? sailing.speedKnots : 0;
+        const surfBoost = sailing?.isSurfing ? 1.38 : 1.0;
+        const hullLevel = smoothstep(1.2, 11.5, spd) * 0.22 * surfBoost * prox;
+        const hullFreq = 320.0 + clamp(spd / 14.0, 0, 1.2) * 820.0 * (sailing?.isSurfing ? 1.18 : 1.0);
+        this.hullWashGain.gain.setTargetAtTime(hullLevel, now, 0.14);
+        this.hullWashBandpass.frequency.setTargetAtTime(hullFreq, now, 0.16);
+      }
+      if (this.rigHumOsc && this.rigHumGain) {
+        const aws = sailing ? sailing.awsKnots : 0;
+        const humLevel = smoothstep(16.0, 38.0, aws) * 0.032 * prox;
+        const humFreq = 265.0 + clamp((aws - 16.0) / 26.0, 0, 1.2) * 240.0;
+        this.rigHumGain.gain.setTargetAtTime(humLevel, now, 0.22);
+        this.rigHumOsc.frequency.setTargetAtTime(humFreq, now, 0.25);
+      }
+      if (this.luffGain && this.luffLfo && this.luffBandpass) {
+        const luff = sailing ? clamp(sailing.luff, 0, 1) : 0;
+        const aws = sailing ? sailing.awsKnots : 0;
+        const luffLevel = smoothstep(0.32, 0.95, luff) * smoothstep(3.5, 18.0, aws) * 0.14 * prox;
+        this.luffGain.gain.setTargetAtTime(luffLevel, now, 0.12);
+        this.luffLfo.frequency.setTargetAtTime(6.5 + clamp(aws / 22.0, 0, 1.2) * 8.5, now, 0.18);
+      }
+      if (sailing && sailing.slamIntensity > 0.30 && prox > 0.15 && now - this.lastSlamTriggerTime > 0.55) {
+        this.triggerHullSlamThud(sailing.slamIntensity * prox);
+        this.lastSlamTriggerTime = now;
+      }
     } catch {
       // Never throw from audio parameter updates
+    }
+  }
+
+  /** Synthesizes a crisp fiberglass bow-slam thud & water-burst splash when slamming into steep chop. */
+  private triggerHullSlamThud(strength: number): void {
+    if (!this.ctx || !this.masterGain || !this.brownBuffer || !this.whiteBuffer) return;
+    try {
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const amp = clamp(strength, 0.05, 1.0);
+
+      // Deep hull fiberglass thud (~95 Hz -> 42 Hz)
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(105.0, now);
+      osc.frequency.exponentialRampToValueAtTime(38.0, now + 0.18);
+
+      const thudGain = ctx.createGain();
+      thudGain.gain.setValueAtTime(0.001, now);
+      thudGain.gain.linearRampToValueAtTime(0.32 * amp, now + 0.012);
+      thudGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.24);
+
+      osc.connect(thudGain);
+      thudGain.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.26);
+
+      // Following bow-spray water splash hiss
+      const spSrc = ctx.createBufferSource();
+      spSrc.buffer = this.whiteBuffer;
+      const spFilt = ctx.createBiquadFilter();
+      spFilt.type = 'bandpass';
+      spFilt.frequency.setValueAtTime(1450.0, now + 0.03);
+      spFilt.frequency.exponentialRampToValueAtTime(520.0, now + 0.48);
+      spFilt.Q.value = 0.7;
+      const spGain = ctx.createGain();
+      spGain.gain.setValueAtTime(0.0001, now + 0.02);
+      spGain.gain.linearRampToValueAtTime(0.16 * amp, now + 0.07);
+      spGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.52);
+      spSrc.connect(spFilt);
+      spFilt.connect(spGain);
+      spGain.connect(this.masterGain);
+      this.trackAndStartThunderSource(spSrc, now + 0.02, 0.54, Math.random() * 2.0, [spFilt, spGain]);
+    } catch {
+      // Ignore safely
     }
   }
 
@@ -426,6 +522,16 @@ export class StormAudioEngine {
     this.rainHighpass = null;
     this.rainBandpass = null;
     this.rainGain = null;
+    this.hullWashSource = null;
+    this.hullWashBandpass = null;
+    this.hullWashGain = null;
+    this.rigHumOsc = null;
+    this.rigHumGain = null;
+    this.luffSource = null;
+    this.luffBandpass = null;
+    this.luffLfo = null;
+    this.luffLfoGain = null;
+    this.luffGain = null;
   }
 
   private trackAndStartThunderSource(
@@ -569,6 +675,53 @@ export class StormAudioEngine {
       this.rainBandpass.connect(this.rainGain);
       this.rainGain.connect(this.masterGain);
 
+      // --- Layer 5A: Sailing Hull Water Rush & Bow Burble ---
+      this.hullWashSource = ctx.createBufferSource();
+      this.hullWashSource.buffer = this.pinkBuffer;
+      this.hullWashSource.loop = true;
+      this.hullWashBandpass = ctx.createBiquadFilter();
+      this.hullWashBandpass.type = 'bandpass';
+      this.hullWashBandpass.frequency.value = 460;
+      this.hullWashBandpass.Q.value = 0.85;
+      this.hullWashGain = ctx.createGain();
+      this.hullWashGain.gain.value = 0.0;
+      this.hullWashSource.connect(this.hullWashBandpass);
+      this.hullWashBandpass.connect(this.hullWashGain);
+      this.hullWashGain.connect(this.masterGain);
+
+      // --- Layer 5B: Standing Rigging / Shroud Aeolian Hum (>16 kt AWS) ---
+      this.rigHumOsc = ctx.createOscillator();
+      this.rigHumOsc.type = 'sine';
+      this.rigHumOsc.frequency.value = 310;
+      this.rigHumGain = ctx.createGain();
+      this.rigHumGain.gain.value = 0.0;
+      this.rigHumOsc.connect(this.rigHumGain);
+      this.rigHumGain.connect(this.masterGain);
+
+      // --- Layer 5C: Sailcloth Luffing Flutter ---
+      this.luffSource = ctx.createBufferSource();
+      this.luffSource.buffer = this.brownBuffer;
+      this.luffSource.loop = true;
+      this.luffBandpass = ctx.createBiquadFilter();
+      this.luffBandpass.type = 'bandpass';
+      this.luffBandpass.frequency.value = 240;
+      this.luffBandpass.Q.value = 1.4;
+      const luffAmpMod = ctx.createGain();
+      luffAmpMod.gain.value = 0.55;
+      this.luffLfo = ctx.createOscillator();
+      this.luffLfo.type = 'sine';
+      this.luffLfo.frequency.value = 9.0;
+      this.luffLfoGain = ctx.createGain();
+      this.luffLfoGain.gain.value = 0.45;
+      this.luffLfo.connect(this.luffLfoGain);
+      this.luffLfoGain.connect(luffAmpMod.gain);
+      this.luffGain = ctx.createGain();
+      this.luffGain.gain.value = 0.0;
+      this.luffSource.connect(this.luffBandpass);
+      this.luffBandpass.connect(luffAmpMod);
+      luffAmpMod.connect(this.luffGain);
+      this.luffGain.connect(this.masterGain);
+
       // Start continuous procedural sources
       const now = ctx.currentTime;
       this.windSource.start(now);
@@ -576,6 +729,10 @@ export class StormAudioEngine {
       this.waveSource.start(now);
       this.waveLfo.start(now);
       this.rainSource.start(now);
+      this.hullWashSource.start(now);
+      this.rigHumOsc.start(now);
+      this.luffSource.start(now);
+      this.luffLfo.start(now);
     } catch {
       // Safely abort initialization if environment blocks Web Audio
       this.ctx = null;

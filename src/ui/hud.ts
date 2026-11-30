@@ -449,6 +449,19 @@ export class NauticalHud {
             <button class="sail-mini-btn reef-btn" data-reef="2" title="Reef 2 — 48% storm area (3)">R2</button>
             <button class="sail-mini-btn reef-btn warm" data-reef="3" title="Furl Mainsail (4)">Off</button>
             <button class="sail-mini-btn active" id="btn-jib-furl" title="Toggle Jib Roller-Furler (J)">Jib</button>
+            <button class="sail-mini-btn warm" id="btn-gennaker" title="Hoist / Drop Asymmetric Downwind Gennaker (G)">Genn</button>
+          </div>
+
+          <div class="sail-slider-row">
+            <span class="sail-slider-label" title="Boom Vang: ease to twist open sail head and spill gusts">Vang</span>
+            <input type="range" id="inp-vang" min="0" max="1" step="0.02" value="0.55" title="Boom Vang twist control (0% twisted/depowered .. 100% tight leech)" />
+            <span class="sail-slider-val" id="val-vang">55%</span>
+          </div>
+
+          <div class="sail-slider-row">
+            <span class="sail-slider-label" title="Outhaul: ease for deep draft in light air, tighten to flatten in heavy breeze">Outh</span>
+            <input type="range" id="inp-outhaul" min="0" max="1" step="0.02" value="0.45" title="Outhaul camber depth (0% full draft .. 100% flat blade)" />
+            <span class="sail-slider-val" id="val-outhaul">45%</span>
           </div>
 
           <div class="sail-slider-row">
@@ -490,7 +503,7 @@ export class NauticalHud {
       </div>
 
       <div class="hud-panel controls-hint" id="tool-hint">
-        Drag to look · Scroll or R/F to climb into Clouds & Stratosphere · WASD fly · Q/E steer boat · Space splash
+        Drag to look · Scroll or R/F to climb into Clouds & Stratosphere · WASD fly · Q/E steer boat · G gennaker · Space splash
       </div>
     `;
 
@@ -501,8 +514,8 @@ export class NauticalHud {
       'mdebug-split-headers', 'mdebug-left-tag', 'mdebug-right-tag', 'mdebug-legend-bar', 'mdebug-meta-left', 'mdebug-rev-label', 'mdebug-meta-time',
       'chart-loc-label', 'chart-storm-counts',
       'h-stw', 'h-sog', 'h-vmg', 'h-awa', 'h-aws', 'h-heel', 'h-ukc', 'h-lwy',
-      'sail-advice', 'sail-trim-panel', 'btn-toggle-trim', 'btn-auto-trim', 'btn-jib-furl',
-      'val-main-sheet', 'val-jib-sheet', 'val-engine', 'lbl-engine',
+      'sail-advice', 'sail-trim-panel', 'btn-toggle-trim', 'btn-auto-trim', 'btn-jib-furl', 'btn-gennaker',
+      'val-main-sheet', 'val-jib-sheet', 'val-vang', 'val-outhaul', 'val-engine', 'lbl-engine',
       'rose-main', 'rose-main-line', 'rose-jib', 'rose-rudder', 'rose-awa', 'rose-twa',
       'probe-card', 'probe-list', 'tool-hint',
       'controls-wrapper', 'controls-body', 'controls-collapse-label', 'chart-panel', 'buoy-card',
@@ -520,6 +533,8 @@ export class NauticalHud {
     this.inputs.exposure = this.root.querySelector('#inp-exposure') as HTMLInputElement;
     this.inputs.mainSheet = this.root.querySelector('#inp-main-sheet') as HTMLInputElement;
     this.inputs.jibSheet = this.root.querySelector('#inp-jib-sheet') as HTMLInputElement;
+    this.inputs.vang = this.root.querySelector('#inp-vang') as HTMLInputElement;
+    this.inputs.outhaul = this.root.querySelector('#inp-outhaul') as HTMLInputElement;
     this.inputs.engine = this.root.querySelector('#inp-engine') as HTMLInputElement;
     this.compassArrowEl = this.root.querySelector('#compass-arrow') as HTMLElement;
   }
@@ -847,6 +862,22 @@ export class NauticalHud {
       this.sim.yacht.controls.jibFurled = !this.sim.yacht.controls.jibFurled;
     });
 
+    this.root.querySelector('#btn-gennaker')?.addEventListener('click', () => {
+      this.sim.yacht.controls.gennakerUp = !this.sim.yacht.controls.gennakerUp;
+    });
+
+    this.inputs.vang.addEventListener('pointerdown', onSheetStart);
+    this.inputs.vang.addEventListener('input', () => {
+      this.sim.yacht.controls.autoTrim = false;
+      this.sim.yacht.controls.vang = parseFloat(this.inputs.vang.value);
+    });
+
+    this.inputs.outhaul.addEventListener('pointerdown', onSheetStart);
+    this.inputs.outhaul.addEventListener('input', () => {
+      this.sim.yacht.controls.autoTrim = false;
+      this.sim.yacht.controls.outhaul = parseFloat(this.inputs.outhaul.value);
+    });
+
     this.inputs.engine.addEventListener('input', () => {
       this.sim.yacht.controls.engineThrottle = parseFloat(this.inputs.engine.value);
     });
@@ -1072,11 +1103,15 @@ export class NauticalHud {
     if (!this.sheetSliderActive) {
       this.inputs.mainSheet.value = yc.mainSheet.toFixed(2);
       this.inputs.jibSheet.value = yc.jibSheet.toFixed(2);
+      this.inputs.vang.value = yc.vang.toFixed(2);
+      this.inputs.outhaul.value = yc.outhaul.toFixed(2);
     }
     const mainTag = hull.mainReef === 3 ? 'OFF' : hull.mainLuff > 0.35 ? 'LUFF' : hull.mainStall > 0.45 ? 'STALL' : `${Math.round(yc.mainSheet * 100)}%`;
     const jibTag = hull.jibFurled ? 'FURL' : hull.jibLuff > 0.35 ? 'LUFF' : hull.jibStall > 0.45 ? 'STALL' : `${Math.round(yc.jibSheet * 100)}%`;
     this.els['val-main-sheet'].textContent = mainTag;
     this.els['val-jib-sheet'].textContent = jibTag;
+    this.els['val-vang'].textContent = `${Math.round(yc.vang * 100)}%`;
+    this.els['val-outhaul'].textContent = `${Math.round(yc.outhaul * 100)}%`;
     this.els['val-engine'].textContent = `${Math.round(yc.engineThrottle * 100)}%`;
 
     this.els['btn-auto-trim'].textContent = yc.autoTrim ? 'Auto-Trim: ON' : 'Manual Trim';
@@ -1090,6 +1125,8 @@ export class NauticalHud {
     });
     this.els['btn-jib-furl'].classList.toggle('active', !yc.jibFurled);
     this.els['btn-jib-furl'].textContent = yc.jibFurled ? 'Jib:Off' : 'Jib';
+    this.els['btn-gennaker'].classList.toggle('active', yc.gennakerUp);
+    this.els['btn-gennaker'].textContent = yc.gennakerUp ? 'Genn:Up' : 'Genn';
 
     this.els['btn-sails-toggle'].textContent = hull.sailsUp ? 'Sails: Up' : 'Sails: Down';
     this.els['btn-sails-toggle'].classList.toggle('active', hull.sailsUp);

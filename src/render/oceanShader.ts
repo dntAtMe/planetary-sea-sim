@@ -556,7 +556,42 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     vec2 combinedSlope = (g1 * 0.36 * midW + g2 * 0.34 * midW * (0.6 + 0.4 * troughSlickMod) * mix(1.0, 0.72, rainKill) + g3 * 0.34 * nearW * troughSlickMod * capillaryDamp) * windNormGain + rainMicro;
     float detailHeight = (s1.a * 0.5 + s2.a * 0.32 + s3.a * 0.18) - 0.5;
 
-    vec3 N = normalize(vWorldNormal + geoEast * combinedSlope.x + geoNorth * combinedSlope.y);
+    // Geometric Kelvin V-wake & bow-wave normal relief around the moving yacht (catches real sun glints!)
+    vec3 kelvinSlope3D = vec3(0.0);
+    if (orbitBlend < 0.35 && uBoatSpeedMs > 0.45) {
+      vec3 relB = vWorldPos - uBoatPos;
+      float bDistSq = dot(relB, relB);
+      if (bDistSq < 1156.0) { // within 34m of yacht
+        float halfLoa = max(uBoatDims.x, 2.5);
+        float halfBeam = max(uBoatDims.y, 0.9);
+        float leewayR = uBoatDims.w;
+        vec3 bFwd = normalize(uBoatFwd);
+        vec3 bRight = normalize(cross(bFwd, U));
+        vec3 wFwd = normalize(bFwd * cos(leewayR) - bRight * sin(leewayR));
+        vec3 wRight = normalize(cross(wFwd, U));
+        float wAlong = dot(relB, wFwd);
+        float wSideSigned = dot(relB, wRight);
+        float wAcross = abs(wSideSigned);
+        float spdGain = clamp((uBoatSpeedMs - 0.4) / 4.2, 0.0, 1.35);
+
+        // Divergent 19.5° Kelvin cusp ridges behind bow
+        float behindBow = max(0.0, halfLoa * 0.65 - wAlong);
+        if (behindBow > 0.0 && behindBow < 30.0) {
+          float kHalfW = halfBeam * 0.80 + behindBow * 0.3535;
+          float dArm = wAcross - kHalfW;
+          float env = exp(-pow(dArm / (0.85 + behindBow * 0.055), 2.0)) * smoothstep(0.0, 2.0, behindBow) * exp(-behindBow * 0.085);
+          float cusp = sin(dArm * 2.45 - uTime * 3.2) * env * spdGain * 0.18;
+          kelvinSlope3D += wRight * (sign(wSideSigned) * cusp) + wFwd * (cusp * 0.35);
+        }
+        // Bow shoulder wave hump right ahead/beside stem
+        float along = dot(relB, bFwd);
+        float dBowA = along - halfLoa * 0.88;
+        float bowEnv = exp(-pow(dBowA / (halfLoa * 0.34), 2.0) - pow(wAcross / (halfBeam * 1.25), 2.0));
+        kelvinSlope3D += (bFwd * (-dBowA * 0.22) + bRight * (sign(wSideSigned) * 0.14)) * bowEnv * spdGain;
+      }
+    }
+
+    vec3 N = normalize(vWorldNormal + geoEast * combinedSlope.x + geoNorth * combinedSlope.y + kelvinSlope3D);
     if (dot(N, V) < 0.025) {
       N = normalize(N + V * (0.045 - dot(N, V)));
     }

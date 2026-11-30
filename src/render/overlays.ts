@@ -314,6 +314,35 @@ export function createOverlaySystem(sim: SeaSimulation): OverlaySystem {
   sprayPoints.frustumCulled = false;
   group.add(sprayPoints);
 
+  // --- 7b. 3D Yacht Bow-Wave & Ochi-Motter Bow-Slamming Spray Burst (64 particles) ---
+  const BOW_SPRAY_COUNT = 64;
+  const bowSprays: SphericalSpray[] = [];
+  const bowSprayPos = new Float32Array(BOW_SPRAY_COUNT * 3);
+  for (let i = 0; i < BOW_SPRAY_COUNT; i++) {
+    bowSprays.push({
+      dir: { x: 0, y: 1, z: 0 },
+      alt: -100,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      life: 10.0,
+      maxLife: 0.7,
+    });
+  }
+  const bowSprayGeo = new THREE.BufferGeometry();
+  bowSprayGeo.setAttribute('position', new THREE.BufferAttribute(bowSprayPos, 3));
+  const bowSprayMat = new THREE.PointsMaterial({
+    color: 0xeef8ff,
+    map: new THREE.CanvasTexture(spriteCanvas),
+    size: 0.85,
+    transparent: true,
+    opacity: 0.0,
+    depthWrite: false,
+  });
+  const bowSprayPoints = new THREE.Points(bowSprayGeo, bowSprayMat);
+  bowSprayPoints.frustumCulled = false;
+  group.add(bowSprayPoints);
+
   // --- 8. Dynamic 3D Slanted Falling Rain Squall Streaks (active inside rain curtains!) ---
   const RAIN_COUNT = 280;
   const rainOffsets = new Float32Array(RAIN_COUNT * 3); // local (east, up, north) offsets around focus
@@ -439,6 +468,12 @@ export function createOverlaySystem(sim: SeaSimulation): OverlaySystem {
             rudderAngleRad: h.rudderAngleRad,
             mainReef: h.mainReef,
             jibFurled: h.jibFurled,
+            jibFurl: h.jibFurl,
+            vang: h.vang,
+            outhaul: h.outhaul,
+            gennakerUp: h.gennakerUp,
+            gennakerAngleRad: h.gennakerAngleRad,
+            gennakerLuff: h.gennakerLuff,
             mainLuff: h.mainLuff,
             jibLuff: h.jibLuff,
             mainStall: h.mainStall,
@@ -645,6 +680,81 @@ export function createOverlaySystem(sim: SeaSimulation): OverlaySystem {
           sArr[i * 3 + 2] = p.dir.z * R;
         }
         sAttr.needsUpdate = true;
+      }
+
+      // --- 7b. 3D Yacht Bow-Wave & Ochi-Motter Bow-Slamming Spray Burst ---
+      const bowSpeedStr = clamp((h.speedThroughWaterKnots - 4.5) / 8.5, 0, 1);
+      const bowSlamStr = clamp(h.slamIntensity, 0, 1);
+      const bowIntensity = clamp(bowSpeedStr * 0.55 + bowSlamStr * 1.15, 0, 1);
+      bowSprayPoints.visible = flags.showTestHull && h.active && !hideSmallCraft && camAlt < 160 && (bowIntensity > 0.04 || bowSprayMat.opacity > 0.02);
+      if (bowSprayPoints.visible) {
+        const targetOp = bowIntensity * (0.28 + 0.42 * atmo.daylight);
+        bowSprayMat.opacity = bowSprayMat.opacity + (targetOp - bowSprayMat.opacity) * Math.min(1, safeDt * 7.0);
+        bowSprayMat.size = 0.65 + bowSlamStr * 0.85;
+
+        const bsAttr = bowSprayGeo.getAttribute('position') as THREE.BufferAttribute;
+        const bsArr = bsAttr.array as Float32Array;
+        const yf = getTangentFrame(h.dir);
+        const sinH = Math.sin(h.headingRad);
+        const cosH = Math.cos(h.headingRad);
+        // Forward (+bow) and Starboard unit vectors in 3D world space
+        const fwdX = yf.east.x * sinH + yf.north.x * cosH;
+        const fwdY = yf.east.y * sinH + yf.north.y * cosH;
+        const fwdZ = yf.east.z * sinH + yf.north.z * cosH;
+        const stbdX = yf.east.x * cosH - yf.north.x * sinH;
+        const stbdY = yf.east.y * cosH - yf.north.y * sinH;
+        const stbdZ = yf.east.z * cosH - yf.north.z * sinH;
+
+        const bowWind = simInst.sampleWindAtDir(h.dir, 3.0);
+        const bowOffM = spec.loaM * 0.42;
+        const leeSign = h.roll >= 0 ? 1 : -1;
+        const spawnProb = clamp(bowSpeedStr * 0.32 + bowSlamStr * 0.85, 0, 1);
+
+        for (let i = 0; i < BOW_SPRAY_COUNT; i++) {
+          const p = bowSprays[i];
+          p.life += safeDt;
+          if (p.life >= p.maxLife) {
+            if (Math.random() < spawnProb) {
+              const side = Math.random() < 0.72 ? leeSign : -leeSign;
+              const along = bowOffM * (0.65 + Math.random() * 0.42);
+              const beamOff = side * spec.beamM * (0.16 + Math.random() * 0.24);
+              const invR = 1.0 / PLANET_RADIUS;
+              p.dir = normalize3({
+                x: h.dir.x + (fwdX * along + stbdX * beamOff) * invR,
+                y: h.dir.y + (fwdY * along + stbdY * beamOff) * invR,
+                z: h.dir.z + (fwdZ * along + stbdZ * beamOff) * invR,
+              });
+              p.alt = h.alt + 0.15 + Math.random() * 0.35;
+              const burst = 1.6 + bowSpeedStr * 2.2 + bowSlamStr * 4.2;
+              const latSpd = side * (1.2 + Math.random() * 2.2) * (0.6 + bowSlamStr * 0.9);
+              const fwdSpd = h.speedThroughWaterKnots * 0.5144 * 0.35;
+              p.vx = fwdX * fwdSpd + stbdX * latSpd + bowWind.vel3D.x * 0.55;
+              p.vy = burst * (0.55 + Math.random() * 0.75);
+              p.vz = fwdZ * fwdSpd + stbdZ * latSpd + bowWind.vel3D.z * 0.55;
+              p.life = 0;
+              p.maxLife = 0.45 + Math.random() * 0.65 + bowSlamStr * 0.35;
+            } else {
+              p.alt = -80;
+            }
+          } else {
+            p.vy -= 9.2 * safeDt;
+            p.alt += p.vy * safeDt;
+            const R = PLANET_RADIUS + Math.max(-2, p.alt);
+            const drag = Math.max(0, 1.0 - safeDt * 1.4);
+            p.vx = p.vx * drag + bowWind.vel3D.x * (1.0 - drag) * 0.65;
+            p.vz = p.vz * drag + bowWind.vel3D.z * (1.0 - drag) * 0.65;
+            p.dir = normalize3({
+              x: p.dir.x * R + p.vx * safeDt,
+              y: p.dir.y * R + (bowWind.vel3D.y * 0.4) * safeDt,
+              z: p.dir.z * R + p.vz * safeDt,
+            });
+          }
+          const R = PLANET_RADIUS + p.alt;
+          bsArr[i * 3 + 0] = p.dir.x * R;
+          bsArr[i * 3 + 1] = p.dir.y * R;
+          bsArr[i * 3 + 2] = p.dir.z * R;
+        }
+        bsAttr.needsUpdate = true;
       }
 
       // --- 8. Dynamic 3D Slanted Rain Streaks & Swirling Snow Squalls (Temperature-Gated!) ---

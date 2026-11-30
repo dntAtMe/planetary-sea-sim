@@ -362,6 +362,7 @@ export class SceneManager {
       else if (e.code === 'Digit3') { yc.mainReef = 2; }
       else if (e.code === 'Digit4') { yc.mainReef = 3; }
       else if (e.code === 'KeyJ') { yc.jibFurled = !yc.jibFurled; }
+      else if (e.code === 'KeyG') { yc.gennakerUp = !yc.gennakerUp; }
       else if (e.code === 'KeyT') { yc.autoTrim = !yc.autoTrim; }
       else if (e.code === 'KeyV') {
         this.setCameraMode(this.cameraMode === 'helm' ? 'hull' : 'helm');
@@ -788,9 +789,24 @@ export class SceneManager {
     this.landmarks.update(this.sim, simVisualDt, camAlt);
     this.overlays.update(this.sim, simVisualDt, this.overlayFlags, camAlt);
 
-    // Optional procedural Web Audio storm/wind/surf/thunder soundscape
+    // Optional procedural Web Audio storm/wind/surf/thunder + 6-DOF sailing soundscape
     const focusWxAudio = this.sim.sampleLocalWeatherAtDir(this.sim.focusDir);
     const thunderCues = this.sim.lightning.drainThunderCues();
+    const ystAudio = this.sim.getYachtState();
+    const yDistM = this.camera.position.distanceTo(
+      new THREE.Vector3(
+        ystAudio.dir.x * (PLANET_RADIUS + ystAudio.alt),
+        ystAudio.dir.y * (PLANET_RADIUS + ystAudio.alt),
+        ystAudio.dir.z * (PLANET_RADIUS + ystAudio.alt)
+      )
+    );
+    const yachtProximity =
+      this.cameraMode === 'helm' ? 1.0 : clamp(1.0 - (yDistM - 10.0) / 55.0, 0, 1);
+    const maxLuff = Math.max(
+      ystAudio.mainReef < 3 ? ystAudio.mainLuff : 0,
+      !ystAudio.jibFurled ? ystAudio.jibLuff : 0,
+      ystAudio.gennakerUp ? ystAudio.gennakerLuff : 0
+    );
     this.audio.update(
       wind.speedKnots,
       this.sim.getSeaSummary().significantWaveHeightM,
@@ -798,7 +814,15 @@ export class SceneManager {
       focusWxAudio.snowFraction,
       camAlt,
       this.sim.config.timeScale,
-      thunderCues
+      thunderCues,
+      {
+        speedKnots: ystAudio.speedThroughWaterKnots,
+        awsKnots: ystAudio.awsKnots,
+        luff: maxLuff,
+        isSurfing: ystAudio.isSurfing,
+        slamIntensity: ystAudio.slamIntensity,
+        proximity: yachtProximity,
+      }
     );
 
     // Pass 1A: Render terrain, shallow seabed AND 3D coastal landmarks/seawalls/piers into seabedTarget

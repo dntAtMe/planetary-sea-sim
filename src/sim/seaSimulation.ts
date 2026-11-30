@@ -72,6 +72,7 @@ export class SeaSimulation {
 
   public config: SimConfig;
   public simTimeSec = 0;
+  private lastBowSlamImpulseSec = -10;
 
   /** Active focus unit direction on the planet surface (tracks camera / sailing zone) */
   public focusDir: Vec3 = { x: 0, y: 0.45, z: 0.89 };
@@ -533,6 +534,22 @@ export class SeaSimulation {
       this.buoy.step(subDt, tSub);
       this.yacht.step(subDt, tSub, yachtBaro, yachtAirC);
       this.drifters.step(subDt, tSub);
+    }
+
+    // Two-way hull-to-ocean coupling: Ochi-Motter bow slamming launches a physical radial splash wave!
+    if (this.yacht.state.slamIntensity > 0.28 && this.simTimeSec - this.lastBowSlamImpulseSec > 0.65) {
+      const yst = this.yacht.state;
+      const yf = getTangentFrame(yst.dir);
+      const sh = Math.sin(yst.headingRad);
+      const ch = Math.cos(yst.headingRad);
+      const bowOff = (this.yacht.spec.loaM * 0.44) / PLANET_RADIUS;
+      const bowDir = normalize3({
+        x: yst.dir.x + (yf.east.x * sh + yf.north.x * ch) * bowOff,
+        y: yst.dir.y + (yf.east.y * sh + yf.north.y * ch) * bowOff,
+        z: yst.dir.z + (yf.east.z * sh + yf.north.z * ch) * bowOff,
+      });
+      this.ocean.addImpulse(bowDir, this.simTimeSec, Math.min(0.65, yst.slamIntensity * 0.52));
+      this.lastBowSlamImpulseSec = this.simTimeSec;
     }
   }
 

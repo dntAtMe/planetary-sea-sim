@@ -8,6 +8,18 @@ const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
 const R_DRY_AIR = 287.05; // J/(kg·K)
 
+// 5 spanwise integration strips for Mainsail (tapered trapezoidal planform with roach)
+const MAIN_STRIP_V = [0.10, 0.30, 0.50, 0.72, 0.90];
+const MAIN_STRIP_AREA_W = [0.275, 0.255, 0.215, 0.160, 0.095]; // sums to 1.000
+
+// 4 spanwise integration strips for Jib/Genoa (deck-sweeping high-aspect triangle)
+const JIB_STRIP_V = [0.12, 0.36, 0.62, 0.86];
+const JIB_STRIP_AREA_W = [0.34, 0.30, 0.22, 0.14]; // sums to 1.00
+
+// 3 spanwise strips for Asymmetric Gennaker
+const GENN_STRIP_V = [0.18, 0.50, 0.82];
+const GENN_STRIP_AREA_W = [0.34, 0.40, 0.26]; // sums to 1.00
+
 export interface SailAeroInput {
   spec: BoatSpec;
   wind: WindEngine;
@@ -24,10 +36,16 @@ export interface SailAeroInput {
   yawVel: number;
   mainSheet: number; // 0 = tight centerline, 1 = eased out
   jibSheet: number; // 0 = tight, 1 = eased out
+  vang?: number; // 0 = eased (twisted open head), 1 = tight (flat leech)
+  outhaul?: number; // 0 = deep full draft, 1 = flat depowered sail
   mainReef: ReefLevel;
   jibFurled: boolean;
+  jibFurl?: number; // Continuous 0..1 deployment (1 = full jib, 0 = furled)
+  gennakerUp?: boolean;
+  gennakerSheet?: number; // 0..1
   prevBoomAngleRad: number;
   prevJibAngleRad: number;
+  prevGennAngleRad?: number;
   simTimeSec: number;
   pressureHpa: number;
   airTempC: number;
@@ -43,7 +61,7 @@ export interface SailAeroResult {
   my: number;
   mz: number;
 
-  // Wind telemetry (at mid-sail height)
+  // Wind telemetry (at fixed mid-rig height, invariant to reefing)
   awaRad: number; // -pi..+pi (+ = from starboard bow)
   awsMs: number;
   twaRad: number; // -pi..+pi (+ = true wind from starboard)
@@ -52,21 +70,29 @@ export interface SailAeroResult {
   // Per-sail geometry & aerodynamic telemetry
   mainBoomRad: number;
   jibAngleRad: number;
+  gennakerAngleRad: number;
   mainAlphaDeg: number;
   jibAlphaDeg: number;
   mainLuff: number; // 0..1
   jibLuff: number; // 0..1
+  gennakerLuff: number; // 0..1
   mainStall: number; // 0..1
   jibStall: number; // 0..1
   mainDriveN: number;
   jibDriveN: number;
+  gennakerDriveN: number;
+  slotEfficiency: number; // 0..1 live jib-main slot boost telemetry
   sailWeatherHelmNm: number;
   airDensity: number;
 }
 
-interface FoilAeroOutput {
-  fFwd: number;
-  fCross: number; // Force perpendicular to mast in the heeled sail plane
+interface StripAggregate {
+  fx: number;
+  fy: number;
+  fz: number;
+  mx: number;
+  my: number;
+  mz: number;
   angleRad: number;
   alphaRad: number;
   luff: number;
@@ -85,38 +111,64 @@ export function airDensityKgM3(pressureHpa: number, airTempC: number): number {
 }
 
 /**
- * Evaluates ORC-inspired soft-sail airfoil CL(alpha) and CD(alpha) across 0..pi.
- * - Optimal attached flow around alpha = 12°..19° (CL ≈ 1.35..1.54)
- * - Smooth stall drop past ~22° into separated bluff-body flow
- * - Luffing flutter below ~8°
+ * Evaluates ORC/Hazen-inspired soft-sail airfoil CL(alpha) and CD(alpha) across 0..pi
+ * with explicit aspect-ratio induced drag C_Di = CL² / (pi * AR_eff * e) and camber (outhaul) control.
  */
 function sailLiftDragCoeffs(
   alphaRad: number,
-  isMain: boolean
+  kind: 'main' | 'jib' | 'gennaker',
+  aspectRatioEff: number,
+  camberDepth: number // 0 = flat (outhaul tight), 1 = full deep draft (outhaul eased)
 ): { cl: number; cd: number; rawStall: number } {
   const a = clamp(alphaRad, 0, Math.PI);
   const sinA = Math.sin(a);
 
-  // Peak attached-flow lift slightly higher for battened mainsail than jib
-  const peakCl = isMain ? 1.50 : 1.42;
-  const optAlpha = isMain ? 17.5 * DEG2RAD : 16.0 * DEG2RAD;
+  let basePeakCl: number;
+  let optAlphaDeg: number;
+  let cdMin: number;
+  let cdBroad: number;
+  let oswaldE: number;
 
-  // Smooth attached-flow lift curve (sinusoidal saturation around optAlpha)
-  const normA = clamp(a / optAlpha, 0, 1.45);
-  const clAttached = peakCl * Math.sin(clamp(normA * (Math.PI * 0.5), 0, Math.PI * 0.68));
+  if (kind === 'gennaker') {
+    basePeakCl = 1.72;
+    optAlphaDeg = 22.5;
+    cdMin = 0.082;
+    cdBroad = 1.38;
+    oswaldE = 0.68;
+  } else if (kind === 'main') {
+    basePeakCl = 1.46 + (camberDepth - 0.5) * 0.24; // 1.34 flat .. 1.58 full draft
+    optAlphaDeg = 16.5 + (camberDepth - 0.5) * 3.0;
+    cdMin = 0.044 + camberDepth * 0.014;
+    cdBroad = 1.24;
+    oswaldE = 0.78;
+  } else {
+    basePeakCl = 1.40 + (camberDepth - 0.5) * 0.18;
+    optAlphaDeg = 15.5 + (camberDepth - 0.5) * 2.2;
+    cdMin = 0.048 + camberDepth * 0.012;
+    cdBroad = 1.18;
+    oswaldE = 0.84; // Deck-sweeping foot acts as aerodynamic endplate!
+  }
 
-  // Post-stall separated flow (flat-plate approximation)
-  const clPost = (isMain ? 0.90 : 0.82) * Math.sin(2.0 * a);
+  const optAlpha = optAlphaDeg * DEG2RAD;
+  const normA = clamp(a / optAlpha, 0, 1.48);
+  const clAttached = basePeakCl * Math.sin(clamp(normA * (Math.PI * 0.5), 0, Math.PI * 0.69));
 
-  const stallBlend = smoothstep(19.5 * DEG2RAD, 34.0 * DEG2RAD, a);
+  // Post-stall separated flow (bluff membrane approximation)
+  const postPeak = kind === 'gennaker' ? 1.05 : kind === 'main' ? 0.90 : 0.82;
+  const clPost = postPeak * Math.sin(2.0 * a);
+
+  const stallStart = (optAlphaDeg + 3.2) * DEG2RAD;
+  const stallEnd = (optAlphaDeg + 17.5) * DEG2RAD;
+  const stallBlend = smoothstep(stallStart, stallEnd, a);
   const cl = clAttached * (1 - stallBlend) + Math.max(0, clPost) * stallBlend;
 
-  // Profile + induced + separated bluff-body drag
-  // Low drag when attached (~0.08..0.15), climbing to ~1.28 broadside at 90°
-  const cdMin = isMain ? 0.055 : 0.062;
-  const cd = cdMin + 1.22 * sinA * sinA + 0.08 * stallBlend * (1 - sinA * sinA);
+  // Explicit 3D lifting-line induced drag + viscous profile drag + separated pressure drag
+  const arSafe = Math.max(1.2, aspectRatioEff);
+  const cdi = (cl * cl) / (Math.PI * arSafe * oswaldE);
+  const sepDrag = cdBroad * sinA * sinA * (0.28 + 0.72 * stallBlend) + 0.12 * sinA * sinA;
+  const cd = cdMin + cdi * (1 - stallBlend * 0.55) + sepDrag;
 
-  const rawStall = smoothstep(21.5 * DEG2RAD, 36.0 * DEG2RAD, a);
+  const rawStall = smoothstep(stallStart + 1.5 * DEG2RAD, stallEnd + 2.0 * DEG2RAD, a);
   return { cl, cd, rawStall };
 }
 
@@ -150,26 +202,142 @@ function computePointApparentWind(
 }
 
 /**
- * Evaluates a single sail (Mainsail or Jib) in the heeled sail plane.
+ * Interpolates local true wind (fwd, rgt, up) at arbitrary height zM from deck/mid/top samples.
  */
-function evaluateSail(
-  awFwd: number,
-  awCross: number,
-  areaM2: number,
-  sheetTrim: number,
-  isMain: boolean,
-  airRho: number,
-  prevAngleRad: number,
-  boatFwdSpeedMs: number,
-  slotClBoost: number,
-  slotCdScale: number
-): FoilAeroOutput {
-  const awSpeed = Math.hypot(awFwd, awCross);
-  if (areaM2 <= 1e-4 || awSpeed < 0.08) {
+function interpWindAtZ(
+  zM: number,
+  zDeck: number,
+  zMid: number,
+  zTop: number,
+  wDeckFwd: number,
+  wDeckRgt: number,
+  wDeckUp: number,
+  wMidFwd: number,
+  wMidRgt: number,
+  wMidUp: number,
+  wTopFwd: number,
+  wTopRgt: number,
+  wTopUp: number
+): { fwd: number; rgt: number; up: number } {
+  if (zM <= zMid) {
+    const t = clamp((zM - zDeck) / Math.max(0.5, zMid - zDeck), 0, 1);
     return {
-      fFwd: 0,
-      fCross: 0,
-      angleRad: prevAngleRad * 0.92,
+      fwd: wDeckFwd + (wMidFwd - wDeckFwd) * t,
+      rgt: wDeckRgt + (wMidRgt - wDeckRgt) * t,
+      up: wDeckUp + (wMidUp - wDeckUp) * t,
+    };
+  }
+  const t = clamp((zM - zMid) / Math.max(0.5, zTop - zMid), 0, 1.15);
+  return {
+    fwd: wMidFwd + (wTopFwd - wMidFwd) * t,
+    rgt: wMidRgt + (wTopRgt - wMidRgt) * t,
+    up: wMidUp + (wTopUp - wMidUp) * t,
+  };
+}
+
+/**
+ * Evaluates a sail via spanwise horizontal strips (5 main / 4 jib / 3 gennaker) with:
+ *  - Per-strip height-sheared & Ekman-veered true wind
+ *  - Per-strip rigid-body angular velocity (omega x r) for realistic masthead roll/pitch aero damping
+ *  - Per-strip aerodynamic twist controlled by boom vang & sheet ease
+ *  - Explicit 3D aspect-ratio induced drag & camber (outhaul) control
+ *  - Continuous jib-main slot boost / backwind choke & downwind blanketing
+ */
+function evaluateSailStrips(params: {
+  kind: 'main' | 'jib' | 'gennaker';
+  stripV: readonly number[];
+  stripW: readonly number[];
+  totalAreaM2: number;
+  baseZ: number;
+  topZ: number;
+  baseX: number;
+  topX: number;
+  sheetTrim: number;
+  maxTwistRad: number;
+  camberDepth: number;
+  aspectRatioEff: number;
+  airRho: number;
+  prevAngleRad: number;
+  boatFwdSpeedMs: number;
+  vBoatFwd: number;
+  vBoatRgt: number;
+  vBoatUp: number;
+  cosRoll: number;
+  sinRoll: number;
+  cosPitch: number;
+  sinPitch: number;
+  pitchVel: number;
+  rollVel: number;
+  yawVel: number;
+  zDeck: number;
+  zMid: number;
+  zTop: number;
+  wDeckFwd: number;
+  wDeckRgt: number;
+  wDeckUp: number;
+  wMidFwd: number;
+  wMidRgt: number;
+  wMidUp: number;
+  wTopFwd: number;
+  wTopRgt: number;
+  wTopUp: number;
+  slotClBoost: number;
+  slotCdScale: number;
+  areaEffectiveness: number; // < 1 when blanketed downwind
+}): StripAggregate {
+  const {
+    kind,
+    stripV,
+    stripW,
+    totalAreaM2,
+    baseZ,
+    topZ,
+    baseX,
+    topX,
+    sheetTrim,
+    maxTwistRad,
+    camberDepth,
+    aspectRatioEff,
+    airRho,
+    prevAngleRad,
+    boatFwdSpeedMs,
+    vBoatFwd,
+    vBoatRgt,
+    vBoatUp,
+    cosRoll,
+    sinRoll,
+    cosPitch,
+    sinPitch,
+    pitchVel,
+    rollVel,
+    yawVel,
+    zDeck,
+    zMid,
+    zTop,
+    wDeckFwd,
+    wDeckRgt,
+    wDeckUp,
+    wMidFwd,
+    wMidRgt,
+    wMidUp,
+    wTopFwd,
+    wTopRgt,
+    wTopUp,
+    slotClBoost,
+    slotCdScale,
+    areaEffectiveness,
+  } = params;
+
+  const effTotalArea = totalAreaM2 * clamp(areaEffectiveness, 0.15, 1.0);
+  if (effTotalArea <= 1e-3) {
+    return {
+      fx: 0,
+      fy: 0,
+      fz: 0,
+      mx: 0,
+      my: 0,
+      mz: 0,
+      angleRad: prevAngleRad * 0.90,
       alphaRad: 0,
       luff: 1.0,
       stall: 0.0,
@@ -177,98 +345,193 @@ function evaluateSail(
     };
   }
 
-  // Apparent wind angle in heeled sail plane: + = from starboard, - = from port
-  const awa = Math.atan2(-awCross, -awFwd);
-  const absAwa = Math.abs(awa);
-  const windSide = awa >= 0 ? 1 : -1;
+  const baseSheetLimit =
+    kind === 'main'
+      ? 0.075 + clamp(sheetTrim, 0, 1) * 1.385 // ~4.3° .. 83.7°
+      : kind === 'jib'
+        ? 0.135 + clamp(sheetTrim, 0, 1) * 1.305 // ~7.7° .. 82.5°
+        : 0.42 + clamp(sheetTrim, 0, 1) * 1.12; // Gennaker: ~24° .. 88°
 
-  // Sheet limit angle from centerline (0 = tight close-hauled, 1 = eased to shrouds)
-  const sheetLimit = isMain
-    ? 0.08 + clamp(sheetTrim, 0, 1) * 1.38 // ~4.6° .. 83.7°
-    : 0.14 + clamp(sheetTrim, 0, 1) * 1.30; // ~8.0° .. 82.5°
+  let fxSum = 0;
+  let fySum = 0;
+  let fzSum = 0;
+  let mxSum = 0;
+  let mySum = 0;
+  let mzSum = 0;
+  let alphaSum = 0;
+  let luffSum = 0;
+  let stallSum = 0;
+  let angleRef = prevAngleRad * 0.92;
+  let anyBacked = false;
 
-  // Detect backed jib during slow tacks or heaving-to:
-  // If jib was sheeted tightly on the opposite side and the wind just crossed the bow slowly
-  const prevSide = prevAngleRad > 0.04 ? 1 : prevAngleRad < -0.04 ? -1 : 0;
-  const jibBacked =
-    !isMain &&
-    prevSide !== 0 &&
-    prevSide === windSide && // Boom/clew is still on windward side (since normal leeward = -windSide)
-    sheetTrim < 0.28 &&
-    absAwa < 0.58 &&
-    boatFwdSpeedMs < 2.2;
+  const nStrips = stripV.length;
+  for (let i = 0; i < nStrips; i++) {
+    const v = stripV[i];
+    const wFrac = stripW[i];
+    const stripArea = effTotalArea * wFrac;
 
-  let angleRad: number;
-  let alphaRad: number;
-  let luff: number;
-  let liftSign = windSide;
+    const sZ = baseZ + (topZ - baseZ) * v;
+    const sX = baseX + (topX - baseX) * v;
+    const rx = sX * cosPitch - sZ * cosRoll * sinPitch;
+    const ry = sZ * sinRoll;
+    const rz = sZ * cosRoll * cosPitch + sX * sinPitch;
 
-  if (jibBacked) {
-    // Wind hits the windward-held clew face: aerodynamic lift + drag both push the bow leeward onto the new tack
-    angleRad = windSide * sheetLimit;
-    alphaRad = clamp(absAwa + sheetLimit, 0.05, 1.35);
-    luff = 0.0;
-    liftSign = windSide; // Same leeward cross-wind sign as normal flow; high alpha drag brakes while pushing bow off
-  } else {
-    const rawAlpha = absAwa - sheetLimit;
-    if (rawAlpha > 0) {
-      // Wind fills the sail taut against the sheet
-      angleRad = -windSide * sheetLimit;
-      alphaRad = rawAlpha;
-      // Early luffing warning if angle of attack is very shallow (< 9°)
-      luff = smoothstep(0.16, 0.0, rawAlpha) * 0.55;
-    } else {
-      // Sail is over-eased or boat is pinching inside sheet limit -> weathervanes & luffs!
-      angleRad = -windSide * Math.min(absAwa, sheetLimit);
-      alphaRad = 0.025; // Minimal residual cloth flutter
-      luff = clamp(0.55 + (-rawAlpha / 0.25) * 0.45, 0.55, 1.0);
+    const sampleZ = Math.max(1.8, rz);
+    const wPt = interpWindAtZ(
+      sampleZ,
+      zDeck,
+      zMid,
+      zTop,
+      wDeckFwd,
+      wDeckRgt,
+      wDeckUp,
+      wMidFwd,
+      wMidRgt,
+      wMidUp,
+      wTopFwd,
+      wTopRgt,
+      wTopUp
+    );
+
+    const aw = computePointApparentWind(
+      wPt.fwd,
+      wPt.rgt,
+      wPt.up,
+      vBoatFwd,
+      vBoatRgt,
+      vBoatUp,
+      rx,
+      ry,
+      rz,
+      pitchVel,
+      rollVel,
+      yawVel
+    );
+
+    // Project apparent wind into heeled sail plane (cross-mast axis = (0, cosRoll, -sinRoll))
+    const awCross = aw.awRgt * cosRoll - aw.awUp * sinRoll;
+    const awSpeed = Math.hypot(aw.awFwd, awCross);
+    if (awSpeed < 0.08) {
+      luffSum += wFrac;
+      continue;
     }
+
+    const awa = Math.atan2(-awCross, -aw.awFwd);
+    const absAwa = Math.abs(awa);
+    const windSide = awa >= 0 ? 1 : -1;
+
+    // Spanwise twist opens the upper leech smoothly (v^1.75 profile)
+    const stripTwist = maxTwistRad * Math.pow(v, 1.75);
+    const stripLimit = clamp(baseSheetLimit + stripTwist, 0.075, 1.54);
+
+    // Backed jib detection during slow tacks or heaving-to
+    const prevSide = prevAngleRad > 0.04 ? 1 : prevAngleRad < -0.04 ? -1 : 0;
+    const jibBacked =
+      kind === 'jib' &&
+      prevSide !== 0 &&
+      prevSide === windSide &&
+      sheetTrim < 0.28 &&
+      absAwa < 0.58 &&
+      boatFwdSpeedMs < 2.2;
+
+    let angleRad: number;
+    let alphaRad: number;
+    let luff: number;
+
+    if (jibBacked) {
+      anyBacked = true;
+      angleRad = windSide * stripLimit;
+      alphaRad = clamp(absAwa + stripLimit, 0.05, 1.35);
+      luff = 0.0;
+    } else if (kind === 'gennaker' && absAwa < 58 * DEG2RAD) {
+      // Gennaker collapses sharply if pinched closer than ~58° AWA!
+      angleRad = -windSide * Math.min(absAwa, stripLimit);
+      alphaRad = 0.03;
+      luff = clamp(0.65 + (58 * DEG2RAD - absAwa) * 1.4, 0.65, 1.0);
+    } else {
+      const rawAlpha = absAwa - stripLimit;
+      if (rawAlpha > 0) {
+        angleRad = -windSide * stripLimit;
+        alphaRad = rawAlpha;
+        luff = smoothstep(0.15, 0.0, rawAlpha) * 0.55;
+      } else {
+        angleRad = -windSide * Math.min(absAwa, stripLimit);
+        alphaRad = 0.025;
+        luff = clamp(0.55 + (-rawAlpha / 0.25) * 0.45, 0.55, 1.0);
+      }
+    }
+
+    if (i === 0) {
+      // Boom / foot angle reference from lower strip (without upper leech twist)
+      angleRef = jibBacked ? windSide * baseSheetLimit : -windSide * Math.min(absAwa, baseSheetLimit);
+    }
+
+    const { cl: baseCl, cd: baseCd, rawStall } = sailLiftDragCoeffs(
+      alphaRad,
+      kind,
+      aspectRatioEff,
+      camberDepth
+    );
+
+    const luffLiftScale = 1.0 - luff * 0.92;
+    const cl = baseCl * luffLiftScale * slotClBoost;
+    const cd = (baseCd + luff * 0.068) * slotCdScale;
+
+    const isNormalBroadRun = absAwa > 98 * DEG2RAD && sheetTrim > 0.85;
+    const stall = isNormalBroadRun ? rawStall * 0.14 : rawStall * (1 - luff);
+
+    const q = 0.5 * airRho * awSpeed * awSpeed;
+    const liftMag = q * stripArea * cl;
+    const dragMag = q * stripArea * cd;
+
+    const uWindFwd = aw.awFwd / awSpeed;
+    const uWindCross = awCross / awSpeed;
+    const uLiftFwd = -uWindCross * windSide;
+    const uLiftCross = uWindFwd * windSide;
+
+    const fFwd = liftMag * uLiftFwd + dragMag * uWindFwd;
+    const fCross = liftMag * uLiftCross + dragMag * uWindCross;
+
+    const fx = fFwd;
+    const fy = fCross * cosRoll;
+    const fz = -fCross * sinRoll;
+
+    fxSum += fx;
+    fySum += fy;
+    fzSum += fz;
+    mxSum += rz * fy - ry * fz;
+    mySum += rx * fz - rz * fx;
+    mzSum += rx * fy - ry * fx * 0.58;
+
+    alphaSum += alphaRad * wFrac;
+    luffSum += luff * wFrac;
+    stallSum += stall * wFrac;
   }
 
-  const { cl: baseCl, cd: baseCd, rawStall } = sailLiftDragCoeffs(alphaRad, isMain);
-
-  // Reduce lift sharply while luffing; add fluttering cloth drag
-  const luffLiftScale = 1.0 - luff * 0.92;
-  const cl = baseCl * luffLiftScale * slotClBoost;
-  const cd = (baseCd + luff * 0.065) * slotCdScale;
-
-  // Discount telemetry stall when reaching/running deep with sheet already eased against the shrouds
-  const isNormalBroadRun = absAwa > 98 * DEG2RAD && sheetTrim > 0.88;
-  const stall = isNormalBroadRun ? rawStall * 0.15 : rawStall * (1 - luff);
-
-  const q = 0.5 * airRho * awSpeed * awSpeed;
-  const liftMag = q * areaM2 * cl;
-  const dragMag = q * areaM2 * cd;
-
-  // Unit vector along apparent wind flow (drag direction)
-  const uWindFwd = awFwd / awSpeed;
-  const uWindCross = awCross / awSpeed;
-
-  // Unit vector perpendicular to apparent wind flow (lift direction: forward & leeward on upwind/reach)
-  const uLiftFwd = -uWindCross * liftSign;
-  const uLiftCross = uWindFwd * liftSign;
-
-  const fFwd = liftMag * uLiftFwd + dragMag * uWindFwd;
-  const fCross = liftMag * uLiftCross + dragMag * uWindCross;
-
   return {
-    fFwd,
-    fCross,
-    angleRad,
-    alphaRad,
-    luff,
-    stall,
-    backed: jibBacked,
+    fx: fxSum,
+    fy: fySum,
+    fz: fzSum,
+    mx: mxSum,
+    my: mySum,
+    mz: mzSum,
+    angleRad: angleRef,
+    alphaRad: alphaSum,
+    luff: clamp(luffSum, 0, 1),
+    stall: clamp(stallSum, 0, 1),
+    backed: anyBacked,
   };
 }
 
 /**
- * Evaluates full 3D yacht aerodynamics across deck (2m), mid-sail (mainCeZ), and masthead (mastHeightM):
+ * Evaluates full 3D multi-strip yacht aerodynamics across the rig:
  * - Ideal-gas air density
- * - Rigid-body angular velocity contribution (omega x r) at each Center of Effort
- * - Heeled sail-plane projection (spilling wind gracefully as heel increases)
- * - Independent Mainsail & Jib airfoils with Jib-Main Slot Effect and Reefing CE drop
- * - Bare hull, cabin, mast, and standing rigging parasitic windage
+ * - 5-strip Mainsail, 4-strip Jib/Genoa & 3-strip Asymmetric Gennaker integration
+ * - Height-sheared & Ekman-veered apparent wind + per-strip (omega x r) masthead damping
+ * - Boom Vang aerodynamic twist & Outhaul camber depth
+ * - Explicit 3D lifting-line induced drag C_Di = CL² / (pi * AR_eff * e)
+ * - Continuous Fossati/ORC Jib-Main Slot interaction + downwind main-on-jib blanketing
+ * - Bare hull, cabin, mast & standing rigging parasitic windage
  */
 export function computeSailAerodynamics(input: SailAeroInput): SailAeroResult {
   const {
@@ -296,203 +559,237 @@ export function computeSailAerodynamics(input: SailAeroInput): SailAeroResult {
     airTempC,
   } = input;
 
+  const vang = clamp(input.vang ?? 0.55, 0, 1);
+  const outhaul = clamp(input.outhaul ?? 0.45, 0, 1);
+  const jibFurl = clamp(input.jibFurl ?? (jibFurled ? 0 : 1), 0, 1);
+  const gennakerUp = Boolean(input.gennakerUp);
+  const gennakerSheet = clamp(input.gennakerSheet ?? 0.65, 0, 1);
+  const prevGennAngleRad = input.prevGennAngleRad ?? prevJibAngleRad;
+
   const rho = airDensityKgM3(pressureHpa, airTempC);
   const cosRoll = Math.cos(roll);
   const sinRoll = Math.sin(roll);
   const cosPitch = Math.cos(pitch);
   const sinPitch = Math.sin(pitch);
 
-  // Boat linear velocity in local tangent frame
   const vBoatFwd = dot3(vel3D, fwd);
   const vBoatRgt = dot3(vel3D, rgt);
   const vBoatUp = radialVel;
 
-  // Sample vertical wind shear profile at deck (2m), reefed mainsail CE, fixed jib/instrument height, and masthead
-  const reefZFactor = REEF_CE_Z_FACTOR[mainReef];
-  const mainCeZ = spec.mainCeZ * reefZFactor;
+  // Fixed-height wind profile sampling (invariant to mainsail reefing!)
   const heelCos = Math.max(0.25, Math.abs(cosRoll));
-  const mainSampleZ = Math.max(2.0, mainCeZ * heelCos);
-  const instSampleZ = Math.max(2.0, spec.mainCeZ * heelCos);
-  const jibSampleZ = Math.max(2.0, spec.jibCeZ * heelCos);
-  const mastSampleZ = Math.max(2.5, spec.mastHeightM * heelCos);
+  const zDeck = 2.0;
+  const zMid = Math.max(2.2, spec.mainCeZ * heelCos);
+  const zTop = Math.max(3.0, spec.mastHeightM * heelCos);
 
-  const wDeck = wind.sampleWindAtDir(dir, 2.0, simTimeSec);
-  const wMainMid = wind.sampleWindAtDir(dir, mainSampleZ, simTimeSec);
-  const wJibMid = wind.sampleWindAtDir(dir, jibSampleZ, simTimeSec);
-  const wInst = wind.sampleWindAtDir(dir, instSampleZ, simTimeSec);
-  const wTop = wind.sampleWindAtDir(dir, mastSampleZ, simTimeSec);
+  const wDeck = wind.sampleWindAtDir(dir, zDeck, simTimeSec);
+  const wMid = wind.sampleWindAtDir(dir, zMid, simTimeSec);
+  const wTop = wind.sampleWindAtDir(dir, zTop, simTimeSec);
 
-  // Convert wind samples into boat local tangent axes (fwd, rgt, up)
   const wDeckFwd = dot3(wDeck.vel3D, fwd);
   const wDeckRgt = dot3(wDeck.vel3D, rgt);
   const wDeckUp = dot3(wDeck.vel3D, up);
 
-  const wMainMidFwd = dot3(wMainMid.vel3D, fwd);
-  const wMainMidRgt = dot3(wMainMid.vel3D, rgt);
-  const wMainMidUp = dot3(wMainMid.vel3D, up);
-
-  const wJibMidFwd = dot3(wJibMid.vel3D, fwd);
-  const wJibMidRgt = dot3(wJibMid.vel3D, rgt);
-  const wJibMidUp = dot3(wJibMid.vel3D, up);
-
-  const wMidFwd = dot3(wInst.vel3D, fwd);
-  const wMidRgt = dot3(wInst.vel3D, rgt);
-  const wMidUp = dot3(wInst.vel3D, up);
+  const wMidFwd = dot3(wMid.vel3D, fwd);
+  const wMidRgt = dot3(wMid.vel3D, rgt);
+  const wMidUp = dot3(wMid.vel3D, up);
 
   const wTopFwd = dot3(wTop.vel3D, fwd);
   const wTopRgt = dot3(wTop.vel3D, rgt);
   const wTopUp = dot3(wTop.vel3D, up);
 
-  // True wind telemetry at fixed un-reefed mid-rig height (invariant to reef state)
+  // True & Apparent wind telemetry at fixed mid-rig reference height
   const twsMs = Math.hypot(wMidFwd, wMidRgt);
   const twaRad = twsMs > 0.05 ? Math.atan2(-wMidRgt, -wMidFwd) : 0;
 
-  // Weighted wind across sail span (65% reefed mid-sail, 20% upper masthead, 15% deck) for Mainsail
-  const wMainFwd = wMainMidFwd * 0.65 + wTopFwd * 0.20 + wDeckFwd * 0.15;
-  const wMainRgt = wMainMidRgt * 0.65 + wTopRgt * 0.20 + wDeckRgt * 0.15;
-  const wMainUp = wMainMidUp * 0.65 + wTopUp * 0.20 + wDeckUp * 0.15;
-
-  // Weighted wind for Jib (independent of mainsail reef state: 60% jib CE, 30% deck, 10% masthead)
-  const wJibFwd = wJibMidFwd * 0.60 + wDeckFwd * 0.30 + wTopFwd * 0.10;
-  const wJibRgt = wJibMidRgt * 0.60 + wDeckRgt * 0.30 + wTopRgt * 0.10;
-  const wJibUp = wJibMidUp * 0.60 + wDeckUp * 0.30 + wTopUp * 0.10;
-
-  // Displaced Centers of Effort in world-aligned boat axes (accounting for heel & pitch)
-  const mainRx = spec.mainCeX * cosPitch - mainCeZ * cosRoll * sinPitch;
-  const mainRy = mainCeZ * sinRoll;
-  const mainRz = mainCeZ * cosRoll * cosPitch + spec.mainCeX * sinPitch;
-
-  const jibCeZ = spec.jibCeZ;
-  const jibRx = spec.jibCeX * cosPitch - jibCeZ * cosRoll * sinPitch;
-  const jibRy = jibCeZ * sinRoll;
-  const jibRz = jibCeZ * cosRoll * cosPitch + spec.jibCeX * sinPitch;
-
-  // Apparent wind at Mainsail CE & Jib CE (including rig angular velocity!)
-  const awMain = computePointApparentWind(
-    wMainFwd,
-    wMainRgt,
-    wMainUp,
-    vBoatFwd,
-    vBoatRgt,
-    vBoatUp,
-    mainRx,
-    mainRy,
-    mainRz,
-    pitchVel,
-    rollVel,
-    yawVel
-  );
-
-  const awJib = computePointApparentWind(
-    wJibFwd,
-    wJibRgt,
-    wJibUp,
-    vBoatFwd,
-    vBoatRgt,
-    vBoatUp,
-    jibRx,
-    jibRy,
-    jibRz,
-    pitchVel,
-    rollVel,
-    yawVel
-  );
-
-  // Unheeled fixed-height apparent wind telemetry (for masthead/instrument display)
   const awInstFwd = wMidFwd - vBoatFwd;
   const awInstRgt = wMidRgt - vBoatRgt;
   const awsMs = Math.hypot(awInstFwd, awInstRgt);
   const awaRad = awsMs > 0.05 ? Math.atan2(-awInstRgt, -awInstFwd) : 0;
-
-  // Project apparent wind into the heeled sail plane (cross-mast axis = (0, cosRoll, -sinRoll))
-  const mainAwCross = awMain.awRgt * cosRoll - awMain.awUp * sinRoll;
-  const jibAwCross = awJib.awRgt * cosRoll - awJib.awUp * sinRoll;
-
-  const mainArea = spec.mainAreaM2 * REEF_AREA_FACTOR[mainReef];
-  const jibArea = jibFurled ? 0 : spec.jibAreaM2;
-
-  // 1. Evaluate Jib first so we know if the Jib-Main Slot Effect is active
-  const jibOut = evaluateSail(
-    awJib.awFwd,
-    jibAwCross,
-    jibArea,
-    jibSheet,
-    false,
-    rho,
-    prevJibAngleRad,
-    vBoatFwd,
-    1.0,
-    1.0
-  );
-
-  // Preliminary check for slot effect (requires both sails drawing cleanly upwind/reaching)
-  const preMain = evaluateSail(
-    awMain.awFwd,
-    mainAwCross,
-    mainArea,
-    mainSheet,
-    true,
-    rho,
-    prevBoomAngleRad,
-    vBoatFwd,
-    1.0,
-    1.0
-  );
-
   const absAwa = Math.abs(awaRad);
-  const slotActive =
-    mainArea > 0.5 &&
-    jibArea > 0.5 &&
-    !jibOut.backed &&
-    absAwa < 135 * DEG2RAD &&
-    preMain.luff < 0.4 &&
-    jibOut.luff < 0.4 &&
-    preMain.stall < 0.6 &&
-    jibOut.stall < 0.6;
 
-  // Re-evaluate mainsail with +16% CL slot boost and -10% drag when slot is active
-  const mainOut = slotActive
-    ? evaluateSail(
-        awMain.awFwd,
-        mainAwCross,
-        mainArea,
-        mainSheet,
-        true,
-        rho,
-        prevBoomAngleRad,
-        vBoatFwd,
-        1.16,
-        0.90
-      )
-    : preMain;
+  // Sail areas & effective aspect ratios
+  const reefAreaF = REEF_AREA_FACTOR[mainReef];
+  const reefZFactor = REEF_CE_Z_FACTOR[mainReef];
+  const mainArea = spec.mainAreaM2 * reefAreaF;
+  const mainSpanM = Math.max(1.5, (spec.mastHeightM - spec.boomHeightM) * reefZFactor);
+  const mainArEff = mainArea > 0.5 ? clamp((mainSpanM * mainSpanM) / mainArea * 1.15, 2.0, 5.2) : 3.2;
 
-  // Convert sail-plane forces (fFwd, fCross) back to boat body forces (fx, fy, fz)
-  // Cross-mast unit vector is (0, cosRoll, -sinRoll)
-  const mainFx = mainOut.fFwd;
-  const mainFy = mainOut.fCross * cosRoll;
-  const mainFz = -mainOut.fCross * sinRoll;
+  const jibArea = spec.jibAreaM2 * jibFurl;
+  const jibSpanM = Math.max(1.5, (spec.jibHeadZ - spec.freeboardM) * Math.sqrt(Math.max(0.25, jibFurl)));
+  const jibArEff = jibArea > 0.5 ? clamp((jibSpanM * jibSpanM) / jibArea * 1.25, 2.2, 5.8) : 3.8;
 
-  const jibFx = jibOut.fFwd;
-  const jibFy = jibOut.fCross * cosRoll;
-  const jibFz = -jibOut.fCross * sinRoll;
+  const gennArea = gennakerUp ? spec.gennakerAreaM2 : 0;
+  const gennArEff = 2.05;
 
-  // Torques from Mainsail & Jib (exact formulas for +x fwd, +y stbd, +z up):
-  //   Roll  (+stbd):   r_z * F_y - r_y * F_z
-  //   Pitch (+bow up): r_x * F_z - r_z * F_x
-  //   Yaw   (+stbd):   r_x * F_y - r_y * F_x (0.55 effective leeward-drive lever accounting for heeled hull balance)
-  const mainMx = mainRz * mainFy - mainRy * mainFz;
-  const mainMy = mainRx * mainFz - mainRz * mainFx;
-  const mainMz = mainRx * mainFy - mainRy * mainFx * 0.55;
+  // Aerodynamic twist: eased vang + eased sheet allows upper leech to twist open (spilling gusts!)
+  const mainMaxTwistRad = ((1.0 - vang) * 16.0 + mainSheet * 9.0 + 3.5) * DEG2RAD;
+  const jibMaxTwistRad = (5.0 + jibSheet * 11.0) * DEG2RAD;
+  const gennMaxTwistRad = (8.0 + gennakerSheet * 10.0) * DEG2RAD;
 
-  const jibMx = jibRz * jibFy - jibRy * jibFz;
-  const jibMy = jibRx * jibFz - jibRz * jibFx;
-  const jibMz = jibRx * jibFy - jibRy * jibFx * 0.55;
+  // Camber depth: outhaul=0 -> full deep draft (1.0), outhaul=1 -> flat blade (0.15)
+  const mainCamber = clamp(1.0 - outhaul * 0.82, 0.15, 1.0);
+  const jibCamber = clamp(0.75 - jibSheet * 0.18 + (1 - jibFurl) * 0.15, 0.25, 0.90);
 
-  // 2. Parasitic windage on bare hull, cabin, mast & standing rigging
+  // Downwind blanketing: on a deep run (>148° AWA), mainsail shadows the jib unless winged-out
+  const downwindShadow =
+    mainArea > 0.5 && !gennakerUp
+      ? smoothstep(145 * DEG2RAD, 168 * DEG2RAD, absAwa) * (1.0 - smoothstep(0.82, 0.96, jibSheet) * 0.55)
+      : 0.0;
+  const jibEff = 1.0 - downwindShadow * 0.68;
+
+  // 1. Evaluate Jib first (independent of mainsail reefing)
+  const jibOut = evaluateSailStrips({
+    kind: 'jib',
+    stripV: JIB_STRIP_V,
+    stripW: JIB_STRIP_AREA_W,
+    totalAreaM2: jibArea,
+    baseZ: spec.freeboardM + 0.35,
+    topZ: spec.jibHeadZ,
+    baseX: spec.jibTackX * 0.58,
+    topX: spec.jibCeX * 0.65,
+    sheetTrim: jibSheet,
+    maxTwistRad: jibMaxTwistRad,
+    camberDepth: jibCamber,
+    aspectRatioEff: jibArEff,
+    airRho: rho,
+    prevAngleRad: prevJibAngleRad,
+    boatFwdSpeedMs: vBoatFwd,
+    vBoatFwd,
+    vBoatRgt,
+    vBoatUp,
+    cosRoll,
+    sinRoll,
+    cosPitch,
+    sinPitch,
+    pitchVel,
+    rollVel,
+    yawVel,
+    zDeck,
+    zMid,
+    zTop,
+    wDeckFwd,
+    wDeckRgt,
+    wDeckUp,
+    wMidFwd,
+    wMidRgt,
+    wMidUp,
+    wTopFwd,
+    wTopRgt,
+    wTopUp,
+    slotClBoost: 1.0,
+    slotCdScale: 1.0,
+    areaEffectiveness: jibEff,
+  });
+
+  // 2. Continuous Fossati/ORC Jib-Main Slot Effect (smoothly ramps with jib deployment, AWA, trim & flow quality!)
+  const slotGeom =
+    mainArea > 0.5 && jibArea > 0.5 && !jibOut.backed
+      ? clamp(jibFurl, 0, 1) *
+        (1.0 - smoothstep(105 * DEG2RAD, 138 * DEG2RAD, absAwa)) *
+        (1.0 - smoothstep(0.20, 0.70, jibOut.luff)) *
+        (1.0 - smoothstep(0.35, 0.80, jibOut.stall))
+      : 0.0;
+  // Over-sheeting jib way tighter than mainsail chokes the slot & backwinds the main luff
+  const slotChoke = smoothstep(0.18, 0.42, mainSheet - jibSheet) * 0.45;
+  const slotEfficiency = clamp(slotGeom * (1.0 - slotChoke), 0, 1);
+
+  const mainSlotClBoost = 1.0 + 0.18 * slotEfficiency;
+  const mainSlotCdScale = 1.0 - 0.12 * slotEfficiency;
+
+  const mainTopZ = spec.boomHeightM + mainSpanM;
+  const mainOut = evaluateSailStrips({
+    kind: 'main',
+    stripV: MAIN_STRIP_V,
+    stripW: MAIN_STRIP_AREA_W,
+    totalAreaM2: mainArea,
+    baseZ: spec.boomHeightM,
+    topZ: mainTopZ,
+    baseX: spec.mainCeX * 1.15,
+    topX: spec.mainCeX * 0.52,
+    sheetTrim: mainSheet,
+    maxTwistRad: mainMaxTwistRad,
+    camberDepth: mainCamber,
+    aspectRatioEff: mainArEff,
+    airRho: rho,
+    prevAngleRad: prevBoomAngleRad,
+    boatFwdSpeedMs: vBoatFwd,
+    vBoatFwd,
+    vBoatRgt,
+    vBoatUp,
+    cosRoll,
+    sinRoll,
+    cosPitch,
+    sinPitch,
+    pitchVel,
+    rollVel,
+    yawVel,
+    zDeck,
+    zMid,
+    zTop,
+    wDeckFwd,
+    wDeckRgt,
+    wDeckUp,
+    wMidFwd,
+    wMidRgt,
+    wMidUp,
+    wTopFwd,
+    wTopRgt,
+    wTopUp,
+    slotClBoost: mainSlotClBoost,
+    slotCdScale: mainSlotCdScale,
+    areaEffectiveness: 1.0,
+  });
+
+  // 3. Asymmetric Gennaker / Spinnaker (downwind powerhouse!)
+  const gennOut = evaluateSailStrips({
+    kind: 'gennaker',
+    stripV: GENN_STRIP_V,
+    stripW: GENN_STRIP_AREA_W,
+    totalAreaM2: gennArea,
+    baseZ: spec.freeboardM + 0.55,
+    topZ: spec.mastHeightM * 0.96,
+    baseX: spec.gennakerCeX * 1.15,
+    topX: spec.gennakerCeX * 0.62,
+    sheetTrim: gennakerSheet,
+    maxTwistRad: gennMaxTwistRad,
+    camberDepth: 0.95,
+    aspectRatioEff: gennArEff,
+    airRho: rho,
+    prevAngleRad: prevGennAngleRad,
+    boatFwdSpeedMs: vBoatFwd,
+    vBoatFwd,
+    vBoatRgt,
+    vBoatUp,
+    cosRoll,
+    sinRoll,
+    cosPitch,
+    sinPitch,
+    pitchVel,
+    rollVel,
+    yawVel,
+    zDeck,
+    zMid,
+    zTop,
+    wDeckFwd,
+    wDeckRgt,
+    wDeckUp,
+    wMidFwd,
+    wMidRgt,
+    wMidUp,
+    wTopFwd,
+    wTopRgt,
+    wTopUp,
+    slotClBoost: 1.0,
+    slotCdScale: 1.0,
+    areaEffectiveness: 1.0,
+  });
+
+  // 4. Parasitic windage on bare hull, cabin, mast & standing rigging
   const rigZ = spec.mastHeightM * 0.48;
-  const rigRx = 0.0;
+  const rigRx = -rigZ * cosRoll * sinPitch;
   const rigRy = rigZ * sinRoll;
-  const rigRz = rigZ * cosRoll;
+  const rigRz = rigZ * cosRoll * cosPitch;
   const awRig = computePointApparentWind(
     (wMidFwd + wTopFwd) * 0.5,
     (wMidRgt + wTopRgt) * 0.5,
@@ -520,35 +817,45 @@ export function computeSailAerodynamics(input: SailAeroInput): SailAeroResult {
   const rigMz = -rigRy * rigFx;
 
   const hullWindZ = spec.freeboardM * 0.65 + spec.cabinHeightM * 0.45;
-  const awHullFwd = wDeckFwd - vBoatFwd;
-  const awHullRgt = wDeckRgt - vBoatRgt;
-  const hullWindSpeed = Math.hypot(awHullFwd, awHullRgt);
+  const awHull = computePointApparentWind(
+    wDeckFwd,
+    wDeckRgt,
+    wDeckUp,
+    vBoatFwd,
+    vBoatRgt,
+    vBoatUp,
+    0,
+    hullWindZ * sinRoll,
+    hullWindZ * cosRoll,
+    pitchVel,
+    rollVel,
+    yawVel
+  );
+  const hullWindSpeed = Math.hypot(awHull.awFwd, awHull.awRgt);
   let hullWindFx = 0;
   let hullWindFy = 0;
   if (hullWindSpeed > 0.05) {
-    // Broadside hull windage area is larger than head-on frontal area
-    const sinRel = Math.abs(awHullRgt) / hullWindSpeed;
-    const cosRel = Math.abs(awHullFwd) / hullWindSpeed;
+    const sinRel = Math.abs(awHull.awRgt) / hullWindSpeed;
+    const cosRel = Math.abs(awHull.awFwd) / hullWindSpeed;
     const effHullArea = spec.hullWindageAreaM2 * (0.42 * cosRel + 1.15 * sinRel);
     const qHull = 0.5 * rho * hullWindSpeed * hullWindSpeed * effHullArea * 0.85;
-    hullWindFx = qHull * (awHullFwd / hullWindSpeed);
-    hullWindFy = qHull * (awHullRgt / hullWindSpeed);
+    hullWindFx = qHull * (awHull.awFwd / hullWindSpeed);
+    hullWindFy = qHull * (awHull.awRgt / hullWindSpeed);
   }
   const hullWindMx = hullWindZ * hullWindFy;
   const hullWindMy = -hullWindZ * hullWindFx;
-  const hullWindMz = 0.15 * spec.lwlM * hullWindFy; // Slight bow-high freeboard leeward drift
+  const hullWindMz = 0.15 * spec.lwlM * hullWindFy;
 
-  const fx = mainFx + jibFx + rigFx + hullWindFx;
-  const fy = mainFy + jibFy + rigFy + hullWindFy;
-  const fz = mainFz + jibFz;
+  const fx = mainOut.fx + jibOut.fx + gennOut.fx + rigFx + hullWindFx;
+  const fy = mainOut.fy + jibOut.fy + gennOut.fy + rigFy + hullWindFy;
+  const fz = mainOut.fz + jibOut.fz + gennOut.fz;
 
-  const mx = mainMx + jibMx + rigMx + hullWindMx;
-  const my = mainMy + jibMy + rigMy + hullWindMy;
-  const mz = mainMz + jibMz + rigMz + hullWindMz;
+  const mx = mainOut.mx + jibOut.mx + gennOut.mx + rigMx + hullWindMx;
+  const my = mainOut.my + jibOut.my + gennOut.my + rigMy + hullWindMy;
+  const mz = mainOut.mz + jibOut.mz + gennOut.mz + rigMz + hullWindMz;
 
-  // Weather helm contribution from sails (positive = rounds up into the wind)
   const windSide = awaRad >= 0 ? 1 : -1;
-  const sailWeatherHelmNm = (mainMz + jibMz) * windSide;
+  const sailWeatherHelmNm = (mainOut.mz + jibOut.mz + gennOut.mz) * windSide;
 
   return {
     fx,
@@ -563,14 +870,18 @@ export function computeSailAerodynamics(input: SailAeroInput): SailAeroResult {
     twsMs,
     mainBoomRad: mainOut.angleRad,
     jibAngleRad: jibOut.angleRad,
+    gennakerAngleRad: gennOut.angleRad,
     mainAlphaDeg: mainOut.alphaRad * RAD2DEG,
     jibAlphaDeg: jibOut.alphaRad * RAD2DEG,
     mainLuff: mainOut.luff,
     jibLuff: jibOut.luff,
+    gennakerLuff: gennOut.luff,
     mainStall: mainOut.stall,
     jibStall: jibOut.stall,
-    mainDriveN: mainFx,
-    jibDriveN: jibFx,
+    mainDriveN: mainOut.fx,
+    jibDriveN: jibOut.fx,
+    gennakerDriveN: gennOut.fx,
+    slotEfficiency,
     sailWeatherHelmNm,
     airDensity: rho,
   };

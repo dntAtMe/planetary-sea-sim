@@ -22,6 +22,12 @@ export interface SailboatVisualInput {
   rudderAngleRad: number;   // Rudder blade deflection
   mainReef: 0 | 1 | 2 | 3;  // 0 = Full, 1 = Reef 1 (72%), 2 = Reef 2 (48%), 3 = Furled/Down
   jibFurled: boolean;
+  jibFurl?: number;         // Continuous 0..1 roller-furling deployment (1 = full, 0 = furled)
+  vang?: number;            // 0..1 boom vang (0 = twisted open head, 1 = flat leech)
+  outhaul?: number;         // 0..1 outhaul (0 = deep full draft, 1 = flat camber)
+  gennakerUp?: boolean;     // Asymmetric downwind gennaker hoist
+  gennakerAngleRad?: number;// Asymmetric gennaker clew angle
+  gennakerLuff?: number;    // [0..1] gennaker collapse/luffing
   mainLuff: number;         // [0..1] fluttering cloth ripple when under-trimmed!
   jibLuff: number;          // [0..1]
   mainStall: number;        // [0..1]
@@ -36,7 +42,7 @@ export interface SailboatVisualSystem {
   group: THREE.Group;
   /** Position of the 1st-person Helm / Cockpit eye point in local boat coordinates */
   getHelmEyeLocal(): THREE.Vector3;
-  /** Updates boat class geometry (if changed) and animates sails, camber, luffing ripples, boom, jib, rudder, telltales & Windex */
+  /** Updates boat class geometry (if changed) and animates sails, camber, luffing ripples, boom, jib, gennaker, rudder, telltales & Windex */
   update(input: SailboatVisualInput, dt: number, simTimeSec: number): void;
 }
 
@@ -97,6 +103,10 @@ interface BuiltRig {
   jibSailGeo: THREE.BufferGeometry;
   jibFurledMesh: THREE.Mesh;
 
+  gennakerPivot: THREE.Group;
+  gennakerSailMesh: THREE.Mesh;
+  gennakerSailGeo: THREE.BufferGeometry;
+
   rudderPivot: THREE.Group;
   helmWheelPivot: THREE.Group | null;
   windexPivot: THREE.Group;
@@ -111,6 +121,8 @@ interface BuiltRig {
   jibClewLocalZ: number;
   jibFootTackOff: number;
   jibHeadTopOff: number;
+  gennHoistH: number;
+  gennFootLen: number;
 
   // Disposable per-build GPU resources (excludes shared procedural textures)
   geometries: THREE.BufferGeometry[];
@@ -1698,6 +1710,37 @@ function buildYachtRig(input: SailboatVisualInput): BuiltRig {
   jibFurledMesh.visible = false;
   jibStayGroup.add(jibFurledMesh);
 
+  // --- 7b. Asymmetric Downwind Gennaker (A2/A3 Ripstop Nylon) on Retractable Bowsprit ---
+  const spritExt = isRacer ? 0.95 : 0.45;
+  const gennTackPos = new THREE.Vector3(0, bowSt.ySheer + 0.06, bowSt.z - spritExt);
+  if (isRacer) {
+    // Sleek retractable carbon bowsprit pole extending forward of the plumb bow
+    const spritAnchor = new THREE.Vector3(0, bowSt.ySheer + 0.04, bowSt.z + 0.55);
+    contentRoot.add(createCylinderBetween(spritAnchor, gennTackPos, 0.032, 0.042, sparMat, 8, geometries));
+  }
+  const gennMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: isRacer ? 0xff5a2c : 0x2299dd,
+      roughness: 0.44,
+      metalness: 0.02,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.91,
+    })
+  );
+  const gennakerPivot = new THREE.Group();
+  gennakerPivot.position.copy(gennTackPos);
+  contentRoot.add(gennakerPivot);
+
+  const gennHoistH = Math.max(4.0, (isRacer ? mastheadY - 0.15 : mastheadY - 0.35) - gennTackPos.y);
+  const gennFootLen = Math.max(2.6, (mastZ - gennTackPos.z) * (isRacer ? 1.48 : 1.32));
+  const gennakerSailGeo = trackGeo(createSailGridGeometry(SAIL_COLS, SAIL_ROWS));
+  const gennakerSailMesh = new THREE.Mesh(gennakerSailGeo, gennMat);
+  gennakerSailMesh.castShadow = true;
+  gennakerSailMesh.frustumCulled = false;
+  gennakerSailMesh.visible = false;
+  gennakerPivot.add(gennakerSailMesh);
+
   // --- 8. Interactive Sailing Tell-Tales (Shroud + Jib Luff Wool Ribbons) ---
   const telltales: TelltaleRibbon[] = [];
 
@@ -1786,6 +1829,9 @@ function buildYachtRig(input: SailboatVisualInput): BuiltRig {
     jibSailMesh,
     jibSailGeo,
     jibFurledMesh,
+    gennakerPivot,
+    gennakerSailMesh,
+    gennakerSailGeo,
     rudderPivot,
     helmWheelPivot,
     windexPivot,
@@ -1798,6 +1844,8 @@ function buildYachtRig(input: SailboatVisualInput): BuiltRig {
     jibClewLocalZ,
     jibFootTackOff,
     jibHeadTopOff,
+    gennHoistH,
+    gennFootLen,
     geometries,
     materials,
   };
@@ -1819,6 +1867,8 @@ function updateMainsailCloth(
   awsKnots: number,
   luff: number,
   stall: number,
+  vang: number,
+  outhaul: number,
   simTimeSec: number
 ): void {
   const posAttr = rig.mainSailGeo.getAttribute('position') as THREE.BufferAttribute;
@@ -1832,13 +1882,16 @@ function updateMainsailCloth(
   const windFactor = clamp(awsKnots / 18.0, 0.12, 1.38);
   const filledFactor = clamp(1.0 - luff * 0.85, 0.08, 1.0);
   const stallFlatten = 1.0 - stall * 0.18;
+  // Outhaul controls draft fullness: 0 = deep full belly (1.28x), 1 = flat blade (0.70x)
+  const outhaulDraftMul = lerp(1.28, 0.70, clamp(outhaul, 0, 1));
   const waveFreq = 10.5 + awsKnots * 0.95;
   const luffAmpBase = luff > 0.05 ? (luff - 0.05) * clamp(awsKnots / 12.0, 0.35, 1.55) * 0.12 : 0;
   const stallBuffet = stall > 0.25 ? (stall - 0.25) * clamp(awsKnots / 15.0, 0.3, 1.3) * 0.045 : 0;
 
-  // Natural upper-sail aerodynamic twist leeward
+  // Boom vang controls upper-leech twist: 0 = eased (wide open twisted head), 1 = cranked flat leech
   const twistSide = windSide >= 0 ? 1 : -1;
-  const twistMax = Math.abs(windSide) * (0.08 + 0.06 * clamp(awsKnots / 20.0, 0, 1)) * filledFactor;
+  const vangTwistMul = lerp(2.15, 0.35, clamp(vang, 0, 1));
+  const twistMax = Math.abs(windSide) * (0.075 + 0.06 * clamp(awsKnots / 20.0, 0, 1)) * vangTwistMul * filledFactor;
 
   for (let r = 0; r <= SAIL_ROWS; r++) {
     const v = r / SAIL_ROWS;
@@ -1859,7 +1912,7 @@ function updateMainsailCloth(
 
       // NACA-style forward-draft aerodynamic airfoil camber (peaking around u = 0.38)
       const camberU = Math.sin(Math.PI * Math.pow(u, 0.76));
-      let x = chord * 0.155 * windFactor * filledFactor * stallFlatten * windSide * camberU * camberV;
+      let x = chord * 0.155 * outhaulDraftMul * windFactor * filledFactor * stallFlatten * windSide * camberU * camberV;
 
       // Upper-leech twist
       x += u * chord * twistZ;
@@ -1893,6 +1946,64 @@ function updateMainsailCloth(
 
   posAttr.needsUpdate = true;
   rig.mainSailGeo.computeVertexNormals();
+}
+
+function updateGennakerCloth(
+  rig: BuiltRig,
+  deployFrac: number,
+  windSide: number,
+  awsKnots: number,
+  luff: number,
+  simTimeSec: number
+): void {
+  const posAttr = rig.gennakerSailGeo.getAttribute('position') as THREE.BufferAttribute;
+  const arr = posAttr.array as Float32Array;
+
+  const hoistH = rig.gennHoistH * deployFrac;
+  const footLen = rig.gennFootLen * (0.28 + 0.72 * deployFrac);
+  const windFactor = clamp(awsKnots / 14.0, 0.16, 1.45);
+  const filledFactor = clamp(1.0 - luff * 0.78, 0.12, 1.0);
+  const sideSign = windSide >= 0 ? 1 : -1;
+  const sideMag = Math.max(0.25, Math.abs(windSide));
+  const waveFreq = 9.0 + awsKnots * 0.75;
+  const luffAmp = luff > 0.08 ? (luff - 0.08) * clamp(awsKnots / 12.0, 0.4, 1.5) * 0.18 : 0;
+
+  for (let r = 0; r <= SAIL_ROWS; r++) {
+    const v = r / SAIL_ROWS;
+    // Asymmetric spinnaker luff bows forward ahead of the tack/head line when filled!
+    const luffFwdCurve = -footLen * 0.24 * Math.sin(Math.PI * Math.pow(v, 0.78)) * filledFactor * windFactor;
+    const headAftShift = rig.gennFootLen * 0.32 * v;
+    const y = 0.08 + v * hoistH;
+
+    // Generous mid-girth shoulder width typical of an A2/A3 asymmetric gennaker
+    const girth = footLen * (Math.pow(1.0 - v, 0.72) + 0.38 * Math.sin(Math.PI * Math.pow(v, 0.85)));
+    const camberV = 0.20 + 0.80 * Math.sin(Math.PI * Math.pow(v, 0.72));
+
+    for (let c = 0; c <= SAIL_COLS; c++) {
+      const u = c / SAIL_COLS;
+      const zBase = luffFwdCurve * (1.0 - u) + headAftShift + u * girth;
+
+      // Deep round downwind parachute camber (~28% chord depth)
+      const camberU = Math.sin(Math.PI * Math.pow(u, 0.68));
+      let x = girth * 0.28 * windFactor * filledFactor * sideSign * sideMag * camberU * camberV;
+
+      // Soft nylon collapse / curl ripples when under-trimmed or sailing too close to wind
+      if (luffAmp > 0.0005 && u > 0) {
+        const phase = u * 9.5 - simTimeSec * waveFreq + v * 3.1;
+        const ripple = 0.65 * Math.sin(phase) + 0.35 * Math.sin(phase * 1.7 + v * 4.0);
+        x += girth * luffAmp * Math.sin(Math.PI * u) * camberV * ripple;
+      }
+
+      const z = zBase - Math.min(girth * 0.14, (x * x) / Math.max(0.6, girth * 2.4));
+      const idx = (r * (SAIL_COLS + 1) + c) * 3;
+      arr[idx + 0] = x;
+      arr[idx + 1] = y;
+      arr[idx + 2] = z;
+    }
+  }
+
+  posAttr.needsUpdate = true;
+  rig.gennakerSailGeo.computeVertexNormals();
 }
 
 function updateJibCloth(
@@ -2101,6 +2212,12 @@ const DEFAULT_INITIAL_INPUT: SailboatVisualInput = {
   rudderAngleRad: 0,
   mainReef: 0,
   jibFurled: false,
+  jibFurl: 1,
+  vang: 0.55,
+  outhaul: 0.45,
+  gennakerUp: false,
+  gennakerAngleRad: 0.5,
+  gennakerLuff: 0,
   mainLuff: 0,
   jibLuff: 0,
   mainStall: 0,
@@ -2116,12 +2233,14 @@ export function createSailboatVisual(): SailboatVisualSystem {
   let rig: BuiltRig = buildYachtRig(DEFAULT_INITIAL_INPUT);
   group.add(rig.contentRoot);
 
-  // Smoothed animation states for silky visual transitions (reefing, furling, Windex damping)
+  // Smoothed animation states for silky visual transitions (reefing, furling, gennaker hoist, Windex damping)
   let smoothMainHoist = 1.0;
   let smoothJibDeploy = 1.0;
+  let smoothGennDeploy = 0.0;
   let smoothWindexRad = 0.0;
   let smoothMainWindSide = 0.6;
   let smoothJibWindSide = 0.6;
+  let smoothGennWindSide = 0.6;
   let initialized = false;
 
   const reefTargetFrac = (reef: 0 | 1 | 2 | 3): number => {
@@ -2155,9 +2274,10 @@ export function createSailboatVisual(): SailboatVisualSystem {
     const blend = initialized ? 1.0 - Math.exp(-safeDt * 6.5) : 1.0;
     const fastBlend = initialized ? 1.0 - Math.exp(-safeDt * 12.0) : 1.0;
 
-    // 1. Boom, Jib & Rudder / Helm Steering
+    // 1. Boom, Jib, Gennaker & Rudder / Helm Steering
     rig.boomPivot.rotation.y = input.boomAngleRad;
     rig.jibPivot.rotation.y = input.jibAngleRad;
+    rig.gennakerPivot.rotation.y = input.gennakerAngleRad ?? input.jibAngleRad;
     rig.rudderPivot.rotation.y = input.rudderAngleRad;
     if (rig.helmWheelPivot) {
       rig.helmWheelPivot.rotation.z = -input.rudderAngleRad * 3.0;
@@ -2178,7 +2298,7 @@ export function createSailboatVisual(): SailboatVisualSystem {
       Math.sin(simTimeSec * (7.0 + input.awsKnots * 0.4)) * 0.025 * clamp(input.awsKnots / 15, 0.2, 1.0);
     rig.windexPivot.rotation.y = smoothWindexRad + windexJitter;
 
-    // 3. Smooth Mainsail Reefing & Aerodynamic Cloth Deformation
+    // 3. Smooth Mainsail Reefing & Aerodynamic Cloth Deformation (with Vang twist & Outhaul camber)
     const targetHoist = reefTargetFrac(input.mainReef);
     smoothMainHoist = lerp(smoothMainHoist, targetHoist, blend);
 
@@ -2202,12 +2322,14 @@ export function createSailboatVisual(): SailboatVisualSystem {
         input.awsKnots,
         clamp(input.mainLuff, 0, 1),
         clamp(input.mainStall, 0, 1),
+        input.vang ?? 0.55,
+        input.outhaul ?? 0.45,
         simTimeSec
       );
     }
 
-    // 4. Smooth Jib / Genoa Furling & Aerodynamic Cloth Deformation
-    const targetJibDeploy = input.jibFurled ? 0.0 : 1.0;
+    // 4. Smooth Jib / Genoa Continuous Roller-Furling & Aerodynamic Cloth Deformation
+    const targetJibDeploy = clamp(input.jibFurl ?? (input.jibFurled ? 0.0 : 1.0), 0.0, 1.0);
     smoothJibDeploy = lerp(smoothJibDeploy, targetJibDeploy, blend);
 
     const rawJibSide = -Math.sin(awaRad + input.jibAngleRad);
@@ -2228,6 +2350,26 @@ export function createSailboatVisual(): SailboatVisualSystem {
         input.awsKnots,
         clamp(input.jibLuff, 0, 1),
         clamp(input.jibStall, 0, 1),
+        simTimeSec
+      );
+    }
+
+    // 4b. Asymmetric Downwind Gennaker Hoist & Parachute Billow Deformation
+    const targetGennDeploy = input.gennakerUp ? 1.0 : 0.0;
+    smoothGennDeploy = lerp(smoothGennDeploy, targetGennDeploy, blend * 0.7);
+    const gennAng = input.gennakerAngleRad ?? input.jibAngleRad;
+    const rawGennSide = -Math.sin(awaRad + gennAng);
+    smoothGennWindSide = lerp(smoothGennWindSide, rawGennSide, blend);
+
+    const gennFlying = smoothGennDeploy > 0.05;
+    rig.gennakerSailMesh.visible = gennFlying;
+    if (gennFlying) {
+      updateGennakerCloth(
+        rig,
+        smoothGennDeploy,
+        smoothGennWindSide,
+        input.awsKnots,
+        clamp(input.gennakerLuff ?? 0, 0, 1),
         simTimeSec
       );
     }
