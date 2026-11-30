@@ -277,8 +277,22 @@ export class WindEngine {
     const zClamped = Math.max(0.35, Math.min(altitudeM, 900));
     const altitudeFactor = clamp(Math.log(zClamped / z0) / Math.log(10.0 / z0), 0.55, 1.85);
 
-    vE = rotE * gustFactor * leeFactor * altitudeFactor * stabilityWind;
-    vS = rotS * gustFactor * leeFactor * altitudeFactor * stabilityWind;
+    // Marine Boundary Layer Ekman Veering: wind smoothly veers clockwise with height in NH
+    // (counter-clockwise in SH, zero at equator) by up to ~16.5° between 10m surface & 260m cloud deck.
+    const ekmanFrac = smoothstep(10.0, 260.0, zClamped);
+    let dirE = rotE;
+    let dirS = rotS;
+    if (ekmanFrac > 0.001) {
+      const hemiSign = clamp(u.y * 4.5, -1.0, 1.0);
+      const ekmanRad = hemiSign * ekmanFrac * (16.5 * DEG2RAD);
+      const cE = Math.cos(ekmanRad);
+      const sE = Math.sin(ekmanRad);
+      dirE = rotE * cE - rotS * sE;
+      dirS = rotE * sE + rotS * cE;
+    }
+
+    vE = dirE * gustFactor * leeFactor * altitudeFactor * stabilityWind;
+    vS = dirS * gustFactor * leeFactor * altitudeFactor * stabilityWind;
 
     // Add real Temperature-Driven Coastal Sea-Breeze / Land-Breeze (from T_land - T_sst!)
     if (this.dynamicWeather) {
