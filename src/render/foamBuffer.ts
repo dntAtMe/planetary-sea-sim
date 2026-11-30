@@ -304,7 +304,7 @@ const FOAM_FRAGMENT_SHADER = /* glsl */ `
       float ringW = 1.45 + ringRadius * 0.095;
       float dRing = (r - ringRadius) / ringW;
       float ringEnv = exp(-(dRing * dRing));
-      float coreEnv = exp(-(r * r) / 6.2) * smoothstep(6.5, 0.0, ringRadius);
+      float coreEnv = exp(-(r * r) / 6.2) * (1.0 - smoothstep(0.0, 6.5, ringRadius));
 
       float splashSig = clamp((ringEnv * 0.92 + coreEnv * 0.95) * sp.w, 0.0, 1.0);
       if (splashSig > 0.01) {
@@ -342,24 +342,29 @@ const FOAM_FRAGMENT_SHADER = /* glsl */ `
       }
 
       float jacobian = clamp(1.0 - comp * uWaveCompBoost, 0.06, 2.0);
-      float crestFold = smoothstep(0.86, 0.18, jacobian);
+      float crestFold = 1.0 - smoothstep(0.18, 0.86, jacobian);
       float crestElev = smoothstep(0.10 * uFocusWaveHs, 0.44 * uFocusWaveHs, waveH);
-      float breakDrive = max(crestFold, crestElev * smoothstep(0.92, 0.44, jacobian) * 0.92);
+      float breakDrive = max(crestFold, crestElev * (1.0 - smoothstep(0.44, 0.92, jacobian)) * 0.92);
 
       if (breakDrive > 0.18 && crestElev > 0.05) {
         float breakIntensity = smoothstep(0.18, 0.72, breakDrive) * crestElev * stormEnable * galeBoost;
 
-        // Organic wind-aligned wave-group breakup for realistic messy whitecap patches & Langmuir seeding
-        vec2 langCoord = vec2(dot(worldPosM, wDir) * 0.036, dot(worldPosM, wPerp) * 0.105);
-        float langPatch = smoothstep(0.22, 0.76, fbm2(langCoord - vec2(uTime * 0.045, 0.0)));
-        float whitecapMask = breakIntensity * (0.38 + 0.85 * langPatch) * (0.45 + 0.75 * frothyTex);
+        // Heavily domain-warped organic wave-group breakup for jagged irregular whitecaps (zero uniform bands!)
+        vec2 warpShift = vec2(
+          fbm2(worldPosM * 0.028 + vec2(3.7, -9.2) - wDir * (uTime * 0.035)) - 0.5,
+          fbm2(worldPosM * 0.028 + vec2(-11.4, 6.1) - wDir * (uTime * 0.028)) - 0.5
+        ) * 16.0;
+        vec2 warpedW = worldPosM + warpShift;
+        vec2 langCoord = vec2(dot(warpedW, wDir) * 0.032, dot(warpedW, wPerp) * 0.068);
+        float langPatch = smoothstep(0.28, 0.78, fbm2(langCoord - vec2(uTime * 0.042, 0.0)));
+        float whitecapMask = breakIntensity * (0.34 + 0.88 * langPatch) * (0.42 + 0.78 * frothyTex);
 
         float wcFresh = clamp(whitecapMask * 1.05, 0.0, 1.0);
-        float wcPersist = clamp(whitecapMask * 0.92, 0.0, 1.0);
+        float wcPersist = clamp(whitecapMask * 0.88, 0.0, 1.0);
 
         foamR = approachStamp(foamR, wcFresh, 10.5, uDt);
-        foamG = approachStamp(foamG, wcPersist, 6.8, uDt);
-        foamB = approachStamp(foamB, clamp(whitecapMask * 0.60, 0.0, 1.0), 7.5, uDt);
+        foamG = approachStamp(foamG, wcPersist, 6.4, uDt);
+        foamB = approachStamp(foamB, clamp(whitecapMask * 0.58, 0.0, 1.0), 7.2, uDt);
       }
     }
 

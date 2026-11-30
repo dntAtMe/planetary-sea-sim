@@ -142,8 +142,8 @@ export function generateOceanTextures(): OceanTexturePack {
     for (let j = 0; j < gridCells; j++) {
       for (let i = 0; i < gridCells; i++) {
         const idx = (j * gridCells + i) * 2;
-        pts[idx + 0] = i + 0.15 + r() * 0.70;
-        pts[idx + 1] = j + 0.15 + r() * 0.70;
+        pts[idx + 0] = i + 0.08 + r() * 0.84;
+        pts[idx + 1] = j + 0.08 + r() * 0.84;
       }
     }
     return pts;
@@ -173,21 +173,22 @@ export function generateOceanTextures(): OceanTexturePack {
       }
     }
     // Cell border ridge (bright white bubble web along cell boundaries!)
-    const edge = Math.exp(-Math.pow((d2 - d1) * 3.8, 2));
+    const edge = Math.exp(-Math.pow((d2 - d1) * 4.2, 2));
     return { f1: d1, edge };
   };
 
-  const ptsCoarse = makePoints(8, 31415);
-  const ptsMed = makePoints(16, 27182);
-  const ptsFine = makePoints(32, 16180);
+  // Mutually coprime Worley cell counts so the 3 bubble octaves never share periodic grid lines
+  const ptsCoarse = makePoints(7, 31415);
+  const ptsMed = makePoints(13, 27182);
+  const ptsFine = makePoints(29, 16180);
 
   for (let y = 0; y < FN; y++) {
     const v = y / FN;
     for (let x = 0; x < FN; x++) {
       const u = x / FN;
-      const wC = evalWorleyEdge(u, v, 8, ptsCoarse);
-      const wM = evalWorleyEdge(u, v, 16, ptsMed);
-      const wF = evalWorleyEdge(u, v, 32, ptsFine);
+      const wC = evalWorleyEdge(u, v, 7, ptsCoarse);
+      const wM = evalWorleyEdge(u, v, 13, ptsMed);
+      const wF = evalWorleyEdge(u, v, 29, ptsFine);
 
       // R: Rich breaking whitecap body (dense lacy patches)
       const body = Math.min(1, Math.max(0, (1.0 - wC.f1 * 0.95) * 0.65 + wM.edge * 0.55 + wF.edge * 0.28));
