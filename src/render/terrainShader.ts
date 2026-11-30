@@ -65,6 +65,9 @@ const TERRAIN_VERTEX_SHADER = /* glsl */ `
 const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
   precision highp float;
 
+  #define PLANET_R ${PLANET_RADIUS.toFixed(1)}
+  #define PI 3.14159265359
+
   varying vec3 vWorldPos;
   varying vec3 vSphereDir;
   varying vec2 vGeoUV;
@@ -193,13 +196,25 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     vec3 moonCol = vec3(0.30, 0.42, 0.66) * moonVis;
     vec3 amb = mix(vec3(0.03, 0.045, 0.08), mix(vec3(0.26, 0.36, 0.48), vec3(0.18, 0.21, 0.25), localCloudCov * 0.65), daylight);
 
+    // Sun-parallaxed volumetric cloud shadow projection onto continents & islands!
+    float orbBlend = smoothstep(650.0, 2400.0, distToCam);
+    float shadowAlt = mix(175.0, 72.0, orbBlend);
+    vec3 sunTan = uSunDir - dot(uSunDir, U) * U;
+    float sunSec = 1.0 / max(sunElev, 0.24);
+    vec3 shadowU = normalize(U + sunTan * clamp((shadowAlt / PLANET_R) * sunSec, 0.0, 0.14));
+    vec2 shUV = vec2(atan(shadowU.x, shadowU.z) / (2.0 * PI) + 0.5, 0.5 - asin(clamp(shadowU.y, -1.0, 1.0)) / PI);
+    vec4 shWx = texture2D(uWeatherTex, shUV);
+    float shCov = shWx.r;
+    float shPrecip = shWx.b;
+
     float cs = cos(-uCloudSpin);
     float sn = sin(-uCloudSpin);
-    vec3 rotU = vec3(U.x * cs - U.z * sn, U.y, U.x * sn + U.z * cs);
-    float clN = noise3(rotU * 11.5) * 0.65 + noise3(rotU * 22.0) * 0.35;
-    float clThr = mix(0.68, 0.14, localCloudCov);
-    float patchShadow = smoothstep(clThr, clThr + 0.26, clN) * smoothstep(0.04, 0.25, localCloudCov);
-    float cloudShadow = 1.0 - clamp(patchShadow * (0.34 + 0.46 * localCloudCov) + localPrecip * 0.26, 0.0, 0.80);
+    vec3 rotU = vec3(shadowU.x * cs - shadowU.z * sn, shadowU.y, shadowU.x * sn + shadowU.z * cs);
+    float clFreq = mix(11.5, 22.0, orbBlend);
+    float clN = noise3(rotU * clFreq) * 0.65 + noise3(rotU * (clFreq * 2.0)) * 0.35;
+    float clThr = mix(0.66, 0.14, shCov);
+    float patchShadow = smoothstep(clThr, clThr + 0.24, clN) * smoothstep(0.05, 0.26, shCov);
+    float cloudShadow = 1.0 - clamp(patchShadow * (0.42 + 0.44 * shCov) + shPrecip * 0.30, 0.0, 0.84);
 
     vec3 N = normalize(vNormal);
     float NdotL = max(dot(N, uSunDir), 0.0);

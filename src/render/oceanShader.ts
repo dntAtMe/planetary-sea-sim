@@ -561,13 +561,23 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
 
     vec3 ambientSky = mix(vec3(0.024, 0.040, 0.072), localZenith * 0.56 + localHorizon * 0.44, daylight) + moonCol * 0.20;
 
+    // Sun-parallaxed volumetric cloud shadow projection onto the sea surface (matches orbital cloud shell!)
+    float shadowAlt = mix(175.0, 72.0, orbitBlend);
+    vec3 sunTan = uSunDir - dot(uSunDir, U) * U;
+    float sunSec = 1.0 / max(sunElev, 0.24);
+    vec3 shadowU = normalize(U + sunTan * clamp((shadowAlt / PLANET_R) * sunSec, 0.0, 0.14));
+    vec4 shWx = texture2D(uWeatherTex, dirToEquirectUV(shadowU));
+    float shCov = shWx.r;
+    float shPrecip = shWx.b;
+
     float cs = cos(-uCloudSpin);
     float sn = sin(-uCloudSpin);
-    vec3 rotU = vec3(U.x * cs - U.z * sn, U.y, U.x * sn + U.z * cs);
-    float clNoise = noise3(rotU * 11.5) * 0.65 + noise3(rotU * 22.0) * 0.35;
-    float clThr = mix(0.68, 0.14, localCloudCov);
-    float patchShadow = smoothstep(clThr, clThr + 0.26, clNoise) * smoothstep(0.04, 0.25, localCloudCov);
-    float cloudShadow = 1.0 - clamp(patchShadow * (0.34 + 0.46 * localCloudCov) + localPrecip * 0.28, 0.0, 0.82);
+    vec3 rotU = vec3(shadowU.x * cs - shadowU.z * sn, shadowU.y, shadowU.x * sn + shadowU.z * cs);
+    float clFreq = mix(11.5, 22.0, orbitBlend);
+    float clNoise = noise3(rotU * clFreq) * 0.65 + noise3(rotU * (clFreq * 2.0)) * 0.35;
+    float clThr = mix(0.66, 0.14, shCov);
+    float patchShadow = smoothstep(clThr, clThr + 0.24, clNoise) * smoothstep(0.05, 0.26, shCov);
+    float cloudShadow = 1.0 - clamp(patchShadow * (0.42 + 0.44 * shCov) + shPrecip * 0.32, 0.0, 0.86);
 
     // =========================================================================
     // 3. Baltic Sea Body Absorption + Seabed Refraction + Underwater Caustics + SSS!
