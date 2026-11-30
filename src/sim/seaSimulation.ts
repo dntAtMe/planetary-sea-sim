@@ -521,16 +521,18 @@ export class SeaSimulation {
       this.convectiveCells
     );
 
-    // Sub-step 6-DOF rigid bodies safely (<= 0.04s per substep) so vessels accelerate smoothly up to 12x with ZERO NaNs!
+    // Sub-step 6-DOF rigid bodies safely (<= 0.04s per substep) with monotonic substep timestamps
     const yachtBaro = this.pressure.samplePressureHpa(this.yacht.state.dir, this.atmosphere.state.sunDir);
     const yachtAirC = this.sampleThermalAtDir(this.yacht.state.dir).airTempC;
     const bodyTotalDt = realDt * Math.min(scale, 12);
     const subSteps = Math.max(1, Math.min(8, Math.ceil(bodyTotalDt / 0.04)));
     const subDt = bodyTotalDt / subSteps;
+    const frameStartTime = this.simTimeSec - wavePhaseDt;
     for (let s = 0; s < subSteps; s++) {
-      this.buoy.step(subDt, this.simTimeSec);
-      this.yacht.step(subDt, this.simTimeSec, yachtBaro, yachtAirC);
-      this.drifters.step(subDt, this.simTimeSec);
+      const tSub = frameStartTime + ((s + 1) / subSteps) * wavePhaseDt;
+      this.buoy.step(subDt, tSub);
+      this.yacht.step(subDt, tSub, yachtBaro, yachtAirC);
+      this.drifters.step(subDt, tSub);
     }
   }
 

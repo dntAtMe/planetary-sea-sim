@@ -71,8 +71,9 @@ export class BuoyPhysics {
     const sW = this.ocean.sampleSurfaceAtDir(dW, simTimeSec);
 
     const avgY = (sC.height * 2 + sN.height + sS.height + sE.height + sW.height) / 6;
-    const targetPitch = Math.atan2(sS.height - sN.height, 2.7) * 0.88;
-    const targetRoll = Math.atan2(sW.height - sE.height, 2.7) * 0.88;
+    // Basis (east=+X, up=+Y, south=+Z): +pitch lifts North (-Z); +roll lifts East (+X)
+    const targetPitch = Math.atan2(sN.height - sS.height, 2.7) * 0.88;
+    const targetRoll = Math.atan2(sE.height - sW.height, 2.7) * 0.88;
 
     const heaveAccel = (avgY - st.alt) * 26.0 + (sC.orbitalUp - st.radialVel) * 4.8;
     st.radialVel += heaveAccel * hDt;
@@ -85,6 +86,12 @@ export class BuoyPhysics {
     st.roll = clamp(st.roll + st.rollVel * hDt, -0.75, 0.75);
 
     const windAtBuoy = this.wind.sampleWindAtDir(u, 2.5, simTimeSec);
+    // Gentle 6-DOF hydrodynamic/wind-vane yaw alignment so buoy slowly weathervanes in sea & breeze
+    const desiredYaw = -(windAtBuoy.fromDeg * Math.PI) / 180;
+    let yawErr = (desiredYaw - st.yaw + Math.PI * 3) % (Math.PI * 2) - Math.PI;
+    st.yawVel += (yawErr * 0.35 - st.yawVel * 1.45) * hDt;
+    st.yaw += st.yawVel * hDt;
+
     const targetVx = sC.current3D.x + sC.orbitalVel.x * 0.42 + windAtBuoy.vel3D.x * 0.025;
     const targetVy = sC.current3D.y + sC.orbitalVel.y * 0.42 + windAtBuoy.vel3D.y * 0.025;
     const targetVz = sC.current3D.z + sC.orbitalVel.z * 0.42 + windAtBuoy.vel3D.z * 0.025;

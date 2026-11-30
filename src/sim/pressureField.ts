@@ -437,6 +437,14 @@ export class PlanetaryPressureField {
   private readonly tropMeta: Float32Array; // [eyeClear, bandMax, shelfMax, sqWindMs]
   private readonly tropActive: Uint8Array;
 
+  // Pre-allocated scratch buffers for compositeFineWeather128x64 (zero per-rebuild GC allocations!)
+  private readonly coarseScratchR = new Uint8Array(2048);
+  private readonly coarseScratchG = new Uint8Array(2048);
+  private readonly coarseScratchB = new Uint8Array(2048);
+  private readonly coarseScratchA = new Uint8Array(2048);
+  private readonly aaTmpR = new Uint8Array(8192);
+  private readonly aaTmpB = new Uint8Array(8192);
+
   // Packed static per-texel geo metadata [sdf, landMask, gradE, gradS] & [eastX, eastZ, climDryBase, elev]
   private readonly geoPackA: Float32Array;
   private readonly geoPackB: Float32Array;
@@ -1794,6 +1802,17 @@ export class PlanetaryPressureField {
       tripleAzDeg,
       occWrapSpanDeg,
     };
+  }
+
+  /**
+   * Public live cold-front azimuth (rad) at angular radius `r` from cyclone center,
+   * accounting for frontal occlusion sweep so lightning & probes stay locked to the front.
+   */
+  public getColdFrontAzimuthRad(c: PressureSystemCenter, r: number): number {
+    const fk = this.computeFrontKinematics(c);
+    const effR = Math.max(r, fk.tripleR);
+    const deg = fk.h > 0 ? fk.coldBaseDeg + effR * 68.0 : fk.coldBaseDeg - effR * 68.0;
+    return deg * DEG2RAD;
   }
 
   private refreshCenterCache(): void {
@@ -3582,10 +3601,21 @@ export class PlanetaryPressureField {
         cMoist[c2 + 1] = convBoost;
         const moistConv = moistureFactor * convBoost;
 
-        const sdf = geoA[f4];
-        const landMask = geoA[f4 + 1];
-        const sstC = tempData[f4] * sstScale - 2.0;
-        const airTempC = tempData[f4 + 1] * airScale - 10.0;
+        const fRow0 = (cy << 1) << 7;
+        const fx0 = cx << 1;
+        const oi0 = fRow0 + fx0;
+        const oi1 = oi0 + 128;
+        const p00 = oi0 << 2;
+        const p10 = (oi0 + 1) << 2;
+        const p01 = oi1 << 2;
+        const p11 = (oi1 + 1) << 2;
+
+        // Average all 4 fine 128x64 texels inside the 2x2 coarse block (eliminates single-corner bias!)
+        const sdf = (geoA[p00] + geoA[p10] + geoA[p01] + geoA[p11]) * 0.25;
+        const landMask = (geoA[p00 + 1] + geoA[p10 + 1] + geoA[p01 + 1] + geoA[p11 + 1]) * 0.25;
+        const sstC = (tempData[p00] + tempData[p10] + tempData[p01] + tempData[p11]) * (0.25 * sstScale) - 2.0;
+        const airTempC =
+          (tempData[p00 + 1] + tempData[p10 + 1] + tempData[p01 + 1] + tempData[p11 + 1]) * (0.25 * airScale) - 10.0;
         const airSeaDeltaC = airTempC - sstC;
 
         const baseCov =
@@ -3668,31 +3698,29 @@ export class PlanetaryPressureField {
           }
         }
 
-        // 4. Orographic lift / Foehn downslope rain shadow from real NASA mountain topography
-        const gE = geoA[f4 + 2];
-        const gS = geoA[f4 + 3];
-        let oro = 0.0;
-        if (gE !== 0 || gS !== 0) {
-          oro = fastTanh((cWind[c3] * gE + cWind[c3 + 1] * gS) * (1.0 / 3400.0));
-          if (oro > 0.02) {
-            const oc = oro * 0.35;
-            cov += oc;
-            typeNum += oc * 0.56;
-            typeDen += oc;
-            precip += oro * 0.30 * moistConv;
-          } else if (oro < -0.02) {
-            cov += oro * 0.28;
-            precip = Math.max(0.0, precip + oro * 0.24);
-          }
+        // 4. Full-128x64 Orographic lift / Foehn downslope rain shadow from real NASA mountain topography
+        const wE = cWind[c3];
+        const wS = cWind[c3 + 1];
+        const oro00 = geoA[p00 + 2] !== 0 || geoA[p00 + 3] !== 0 ? fastTanh((wE * geoA[p00 + 2] + wS * geoA[p00 + 3]) * (1.0 / 3400.0)) : 0.0;
+        const oro10 = geoA[p10 + 2] !== 0 || geoA[p10 + 3] !== 0 ? fastTanh((wE * geoA[p10 + 2] + wS * geoA[p10 + 3]) * (1.0 / 3400.0)) : 0.0;
+        const oro01 = geoA[p01 + 2] !== 0 || geoA[p01 + 3] !== 0 ? fastTanh((wE * geoA[p01 + 2] + wS * geoA[p01 + 3]) * (1.0 / 3400.0)) : 0.0;
+        const oro11 = geoA[p11 + 2] !== 0 || geoA[p11 + 3] !== 0 ? fastTanh((wE * geoA[p11 + 2] + wS * geoA[p11 + 3]) * (1.0 / 3400.0)) : 0.0;
+        this.orographicLiftGrid[oi0] = oro00;
+        this.orographicLiftGrid[oi0 + 1] = oro10;
+        this.orographicLiftGrid[oi1] = oro01;
+        this.orographicLiftGrid[oi1 + 1] = oro11;
+
+        const oro = (oro00 + oro10 + oro01 + oro11) * 0.25;
+        if (oro > 0.02) {
+          const oc = oro * 0.35;
+          cov += oc;
+          typeNum += oc * 0.56;
+          typeDen += oc;
+          precip += oro * 0.30 * moistConv;
+        } else if (oro < -0.02) {
+          cov += oro * 0.28;
+          precip = Math.max(0.0, precip + oro * 0.24);
         }
-        const fRow0 = (cy << 1) << 7;
-        const fx0 = cx << 1;
-        const oi0 = fRow0 + fx0;
-        const oi1 = oi0 + 128;
-        this.orographicLiftGrid[oi0] = oro;
-        this.orographicLiftGrid[oi0 + 1] = oro;
-        this.orographicLiftGrid[oi1] = oro;
-        this.orographicLiftGrid[oi1 + 1] = oro;
 
         const o8 = cIdx << 3;
         cOut[o8 + 0] = cov;
@@ -3730,12 +3758,11 @@ export class PlanetaryPressureField {
     const inv24 = 1.0 / 24.0;
     const littleEndian = IS_LITTLE_ENDIAN;
 
-    // Pre-pack 64x32 coarse RGBA bytes so ALL 128x64 texels get exact 9/3/3/1 bilinear upsampling
-    // (eliminates 5.6° square staircase notches across the entire globe in <0.06 ms!)
-    const coarseR = new Uint8Array(2048);
-    const coarseG = new Uint8Array(2048);
-    const coarseB = new Uint8Array(2048);
-    const coarseA = new Uint8Array(2048);
+    // Pre-pack 64x32 coarse RGBA bytes into pre-allocated scratch arrays (zero GC allocations!)
+    const coarseR = this.coarseScratchR;
+    const coarseG = this.coarseScratchG;
+    const coarseB = this.coarseScratchB;
+    const coarseA = this.coarseScratchA;
     for (let cIdx = 0; cIdx < 2048; cIdx++) {
       const o8 = cIdx << 3;
       const cCov = cOut[o8 + 0];
@@ -3931,8 +3958,8 @@ export class PlanetaryPressureField {
 
     // Ultra-fast 1-pass separable [1, 2, 1] / 4 anti-aliasing filter on cloud coverage (R) & precip (B)
     // outside calm Tropical Eyes -> guarantees 100% organic, stair-free cloud edges across the entire planet!
-    const tmpR = new Uint8Array(8192);
-    const tmpB = new Uint8Array(8192);
+    const tmpR = this.aaTmpR;
+    const tmpB = this.aaTmpB;
     for (let iy = 0; iy < 64; iy++) {
       const row = iy << 7;
       for (let ix = 0; ix < 128; ix++) {

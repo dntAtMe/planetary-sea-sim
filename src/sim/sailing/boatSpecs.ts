@@ -230,7 +230,7 @@ export const BOAT_SPECS: Record<BoatClassId, BoatSpec> = {
     freeboardM: 1.18,
     mastHeightM: 14.8,
     boomLengthM: 4.65,
-    boomHeightM: 1.65,
+    boomHeightM: 2.25,
     jibTackX: 5.25,
     jibHeadZ: 13.4,
 

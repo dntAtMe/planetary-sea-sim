@@ -803,7 +803,8 @@ export class SceneManager {
 
     // Pass 1A: Render terrain, shallow seabed AND 3D coastal landmarks/seawalls/piers into seabedTarget
     // so oceanShader gets millimeter-accurate water thickness for refraction, caustics & zero-clip contact foam!
-    if (camAlt < 650) {
+    // Threshold (680m) strictly covers oceanShader's seabed sampling cutoff (640m) to avoid stale frozen frames.
+    if (camAlt < 680) {
       this.ocean.mesh.visible = false;
       this.overlays.group.visible = false;
       this.renderer.setRenderTarget(this.seabedTarget);

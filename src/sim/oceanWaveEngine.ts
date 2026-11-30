@@ -692,9 +692,21 @@ export class OceanWaveEngine {
         Q *= clamp(1.0 + oppCurrent * 0.65, 0.72, 1.52);
       }
 
+      // Prevent steep Gerstner horizontal loops from self-intersecting in shallow shoaling water (matches GPU 1:1)
+      Q *= 0.42 + 0.58 * smoothstep(0.6, 6.5, depth);
+
+      // WKB Snell's Law coastal refraction: alongshore wavenumber is conserved while cross-shore
+      // wavenumber grows toward the beach, genuinely bending wave crests parallel to curved shorelines!
+      let refractPhaseShift = 0;
       if (refractBlend > 0.01) {
         const alignShore = tx * shoreNX + ty * shoreNY + tz * shoreNZ;
         amp *= 0.35 + 0.65 * smoothstep(-0.45, 0.35, alignShore);
+        if (geo.coastSdf < 0 && geo.coastSdf > -120.0 && alignShore > 0.0) {
+          const sNorm = clamp(-geo.coastSdf / 120.0, 0.0, 1.0);
+          const refractDist = 18.0 * (1.0 - sNorm) * (1.0 - sNorm);
+          const longWaveRefract = clamp(0.18 / Math.max(k, 0.03), 0.35, 1.85);
+          refractPhaseShift = k * refractDist * longWaveRefract * smoothstep(0.0, 0.38, alignShore);
+        }
         tx = tx * (1 - refractBlend) + shoreNX * refractBlend;
         ty = ty * (1 - refractBlend) + shoreNY * refractBlend;
         tz = tz * (1 - refractBlend) + shoreNZ * refractBlend;
@@ -706,10 +718,7 @@ export class OceanWaveEngine {
         }
       }
 
-      // Prevent steep Gerstner horizontal loops from self-intersecting in shallow shoaling water (matches oceanShader.ts)
-      Q *= 0.42 + 0.58 * smoothstep(0.6, 6.5, depth);
-
-      const theta = k * PLANET_RADIUS * (dx * duX + dy * duY + dz * duZ) + focusPhase;
+      const theta = k * PLANET_RADIUS * (dx * duX + dy * duY + dz * duZ) + focusPhase + refractPhaseShift;
       const s = Math.sin(theta);
       const c = Math.cos(theta);
 
@@ -724,17 +733,18 @@ export class OceanWaveEngine {
       orbTY += ty * qa * omega * c;
       orbTZ += tz * qa * omega * c;
 
-      const kaS = k * amp * s;
-      slopeX += tx * kaS;
-      slopeY += ty * kaS;
-      slopeZ += tz * kaS;
-      compression += k * qa * c;
+      const comp = k * qa * c;
+      const trochoidSlope = (k * amp * s) / Math.max(0.42, 1.0 - comp);
+      slopeX += tx * trochoidSlope;
+      slopeY += ty * trochoidSlope;
+      slopeZ += tz * trochoidSlope;
+      compression += comp;
     }
 
     // Shoaling Surf Bore & Rhythmic Beach Swash Run-Up (matches oceanShader.ts constant-omega dispersion -> ZERO phase-folding spikes!)
     // Real shoaling waves conserve angular frequency omega; spatially varying omega(depth)*simTimeSec causes Nyquist aliasing at late times.
-    if (refractBlend > 0.02 && geo.coastSdf > -110 && geo.coastSdf < 18) {
-      const surfZone = smoothstep(-110, -18, geo.coastSdf) * (1.0 - smoothstep(-2, 16, geo.coastSdf));
+    if (refractBlend > 0.02 && geo.coastSdf > -110.0 && geo.coastSdf < 18.0) {
+      const surfZone = smoothstep(-110.0, -18.0, geo.coastSdf) * (1.0 - smoothstep(-2.0, 16.0, geo.coastSdf));
       const shallowCap = 0.22 + 0.78 * smoothstep(0.0, 4.5, depth);
       const surfAmp = clamp(0.09 + this.summary.significantWaveHeightM * 0.14, 0.08, 0.54) * surfZone * shallowCap;
       const kSurf = 0.115;
@@ -792,18 +802,22 @@ export class OceanWaveEngine {
       }
     }
 
-    // McCowan H/d > 0.78 Shallow-Water Plunging Breaker Criterion (matches GPU shader 1:1!)
+    // McCowan H/d > 0.78 Shallow-Water Plunging Breaker Criterion (1:1 matched to GPU shader!)
     let plungeFoam = 0;
-    if (depth > 0.25 && depth < 14.0 && dispH > 0.08) {
-      const hOverD = (2.0 * dispH) / Math.max(depth, 0.45);
-      const breakRatio = smoothstep(0.68, 0.96, hOverD);
+    if (depth > 0.55 && depth < 15.0 && dispH > 0.10) {
+      const depthEnv = smoothstep(0.55, 2.5, depth) * (1.0 - smoothstep(8.5, 14.5, depth));
+      const crestEnv = smoothstep(0.10, 0.38, dispH);
+      const hOverD = (2.0 * dispH) / Math.max(depth, 0.85);
+      const breakRatio = smoothstep(0.68, 1.05, hOverD) * depthEnv * crestEnv;
       if (breakRatio > 0.01) {
-        // Plunging wave crest leans shoreward and limits maximum crest height before collapsing into surf foam
-        const curlPush = breakRatio * Math.min(dispH * 0.65, 1.2);
+        const curlPush = breakRatio * Math.min(dispH * 0.26, 0.38);
         dispTX += shoreNX * curlPush;
         dispTY += shoreNY * curlPush;
         dispTZ += shoreNZ * curlPush;
-        compression += breakRatio * 0.58;
+        slopeX += shoreNX * (breakRatio * 0.34);
+        slopeY += shoreNY * (breakRatio * 0.34);
+        slopeZ += shoreNZ * (breakRatio * 0.34);
+        compression += breakRatio * 0.42;
         plungeFoam = breakRatio;
       }
     }

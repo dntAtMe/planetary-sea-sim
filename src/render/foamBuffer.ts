@@ -56,6 +56,8 @@ const FOAM_FRAGMENT_SHADER = /* glsl */ `
   uniform vec2 uBoatLocalPos;
   uniform vec2 uBoatFwdLocal;
   uniform float uBoatSpeedMs;
+  uniform vec4 uBoatDims;       // (halfLoaM, halfBeamM, heelRad, leewayRad)
+  uniform vec4 uBoatWakeMeta;   // (engineThrottle, isSurfing, rudderRad, 0)
   uniform vec2 uBuoyLocalPos;
 
   uniform vec4 uDrifters[MAX_DRIFTERS];    // (mE, mN, active, 0)
@@ -163,54 +165,78 @@ const FOAM_FRAGMENT_SHADER = /* glsl */ `
     float frothyTex  = clamp(patchNoise * 0.62 + fineNoise * 0.38, 0.0, 1.0);
 
     // =========================================================================
-    // 2. 9m Sailboat Hull, Bow Wave, 19.5-deg Kelvin V-Wake & Stern Froth
+    // 2. Class-Scaled Sailboat Hull, Heeled Bow Wave, Leeway Kelvin V-Wake & Propwash
     // =========================================================================
     vec2 relBoat = mPos - uBoatLocalPos;
     float boatDistSq = dot(relBoat, relBoat);
-    if (boatDistSq < 625.0) { // Within 25m of hull center
+    if (boatDistSq < 784.0) { // Within 28m of hull center
+      float halfLoa = max(uBoatDims.x, 2.5);
+      float halfBeam = max(uBoatDims.y, 0.9);
+      float heelRad = uBoatDims.z;
+      float leewayRad = uBoatDims.w;
+      float engProp = clamp(abs(uBoatWakeMeta.x), 0.0, 1.0);
+      float surfBoost = uBoatWakeMeta.y;
+
       vec2 bFwd = normalize(uBoatFwdLocal + vec2(0.0001, 0.0));
       vec2 bRight = vec2(bFwd.y, -bFwd.x);
 
+      // Hull coordinates along physical heading
       float along = dot(relBoat, bFwd);
-      float across = abs(dot(relBoat, bRight));
+      float signedAcross = dot(relBoat, bRight);
+      float across = abs(signedAcross);
 
-      float speedF = smoothstep(0.25, 3.0, uBoatSpeedMs);
-      float bowGain = clamp(uBoatSpeedMs / 2.2, 0.14, 1.25);
+      // Wake trail aligns with true course-through-water (heading + leeway!)
+      float cLw = cos(leewayRad);
+      float sLw = sin(leewayRad);
+      vec2 wakeFwd = normalize(bFwd * cLw - bRight * sLw);
+      vec2 wakeRight = vec2(wakeFwd.y, -wakeFwd.x);
+      float wAlong = dot(relBoat, wakeFwd);
+      float wAcross = abs(dot(relBoat, wakeRight));
 
-      // 9m tapered hull waterline collar
-      float hullNormX = along / 4.45;
-      float hullNormY = across / 1.55;
+      float speedF = smoothstep(0.25, 3.2, uBoatSpeedMs) * (1.0 + 0.25 * surfBoost);
+      float bowGain = clamp(uBoatSpeedMs / 2.2, 0.14, 1.35) * (1.0 + 0.22 * surfBoost);
+
+      // Heel-asymmetric immersed leeward rail & bow bias (+heel = heeled to starboard +bRight)
+      float heelSideShift = sin(heelRad) * halfBeam * 0.28;
+      float leeBoost = 1.0 + clamp(sin(heelRad) * sign(signedAcross) * 0.42, -0.25, 0.48);
+
+      // Tapered hull waterline collar scaled to actual boat LOA & Beam
+      float hullNormX = along / (halfLoa * 0.96);
+      float hullNormY = (signedAcross - heelSideShift) / (halfBeam * 1.12);
       float hullEllip = sqrt(hullNormX * hullNormX + hullNormY * hullNormY);
       float dCollar = (hullEllip - 1.02) / 0.28;
-      float hullCollar = exp(-(dCollar * dCollar)) * (0.36 + 0.54 * min(bowGain, 1.0));
+      float hullCollar = exp(-(dCollar * dCollar)) * (0.34 + 0.56 * min(bowGain, 1.0)) * leeBoost;
 
-      // Swept bow-wave mustache & bow-shoulder spray
-      float dBowAlong = (along - (3.95 - across * 0.46)) / 1.05;
-      float dBowAcross = across / (1.30 + 0.55 * speedF);
-      float bowWave = exp(-(dBowAlong * dBowAlong) - (dBowAcross * dBowAcross)) * bowGain;
+      // Swept bow-wave mustache & leeward bow-shoulder spray
+      float bowTip = halfLoa * 0.88;
+      float dBowAlong = (along - (bowTip - across * 0.44)) / (halfLoa * 0.24);
+      float dBowAcross = (signedAcross - heelSideShift * 0.7) / (halfBeam * 0.88 + 0.50 * speedF);
+      float bowWave = exp(-(dBowAlong * dBowAlong) - (dBowAcross * dBowAcross)) * bowGain * leeBoost;
 
-      float dSprayA = (along - 2.35) / 1.35;
-      float dSprayC = (across - (1.45 + 0.35 * speedF)) / 0.65;
-      float bowSpray = exp(-(dSprayA * dSprayA) - (dSprayC * dSprayC)) * speedF * 0.85;
+      float dSprayA = (along - halfLoa * 0.52) / (halfLoa * 0.30);
+      float dSprayC = (across - (halfBeam * 1.02 + 0.35 * speedF)) / (halfBeam * 0.44);
+      float bowSpray = exp(-(dSprayA * dSprayA) - (dSprayC * dSprayC)) * speedF * (0.85 + 0.35 * surfBoost) * leeBoost;
 
-      // Dual 19.5-degree Kelvin V-arms (tan(19.47 deg) = 0.3535)
-      float behindBow = max(0.0, 2.2 - along);
-      float kelvinHalfW = 1.15 + behindBow * 0.3535;
-      float armW = 0.72 + behindBow * 0.048;
-      float dArm = (across - kelvinHalfW) / armW;
+      // Dual 19.5-degree Kelvin V-arms aligned with course-through-water (narrows slightly when planing/surfing!)
+      float kelvinTan = mix(0.3535, 0.275, surfBoost * 0.75);
+      float behindBow = max(0.0, halfLoa * 0.50 - wAlong);
+      float kelvinHalfW = halfBeam * 0.82 + behindBow * kelvinTan;
+      float armW = halfBeam * 0.46 + behindBow * 0.046;
+      float dArm = (wAcross - kelvinHalfW) / armW;
       float kelvinV = exp(-(dArm * dArm))
-                    * smoothstep(0.0, 2.2, behindBow)
-                    * exp(-behindBow * 0.13)
+                    * smoothstep(0.0, halfLoa * 0.48, behindBow)
+                    * exp(-behindBow * 0.12)
                     * speedF;
 
-      // Churning rudder & stern centerline froth
-      float behindStern = max(0.0, -3.4 - along);
-      float sternW = 1.02 + behindStern * 0.085;
-      float dStern = across / sternW;
+      // Churning rudder, planing transom rooster-tail & engine propwash froth
+      float sternPos = -halfLoa * 0.78;
+      float behindStern = max(0.0, sternPos - wAlong);
+      float sternW = halfBeam * 0.68 + behindStern * 0.082;
+      float dStern = wAcross / sternW;
       float sternFroth = exp(-(dStern * dStern))
-                       * smoothstep(0.0, 1.3, -along - 2.5)
-                       * exp(-behindStern * 0.18)
-                       * (0.28 + 0.92 * speedF);
+                       * smoothstep(0.0, 1.25, -wAlong - halfLoa * 0.55)
+                       * exp(-behindStern * 0.17)
+                       * (0.24 + 0.92 * speedF + 0.55 * engProp + 0.35 * surfBoost);
 
       float wakeMod = 0.52 + 0.72 * frothyTex;
       float boatFresh = clamp(max(max(bowWave, bowSpray), max(hullCollar * 0.88, max(sternFroth * 0.95, kelvinV * 0.80))) * wakeMod, 0.0, 1.0);
@@ -400,6 +426,8 @@ export function createFoamAdvectionBuffer(): FoamAdvectionBuffer {
       uBoatLocalPos: { value: new THREE.Vector2(9999, 9999) },
       uBoatFwdLocal: { value: new THREE.Vector2(0, 1) },
       uBoatSpeedMs: { value: 0.0 },
+      uBoatDims: { value: new THREE.Vector4(3.75, 1.28, 0.0, 0.0) },
+      uBoatWakeMeta: { value: new THREE.Vector4(0.0, 0.0, 0.0, 0.0) },
       uBuoyLocalPos: { value: new THREE.Vector2(9999, 9999) },
 
       uDrifters: { value: drifterUniforms },
@@ -518,10 +546,23 @@ export function createFoamAdvectionBuffer(): FoamAdvectionBuffer {
       u.uWindSpeedMs.value = wind.speedMs;
       u.uFocusWaveHs.value = sim.getSeaSummary().significantWaveHeightM;
 
-      // 1. Sailboat local tangent coordinates & heading
+      // 1. Sailboat local tangent coordinates, heading, class dimensions, leeway & heel
       const hull = sim.getTestHullState();
+      const spec = sim.getBoatSpec();
       const boatPosVec = u.uBoatLocalPos.value as THREE.Vector2;
       const boatFwdVec = u.uBoatFwdLocal.value as THREE.Vector2;
+      (u.uBoatDims.value as THREE.Vector4).set(
+        spec.loaM * 0.5,
+        spec.beamM * 0.5,
+        hull.roll,
+        (hull.leewayDeg * Math.PI) / 180
+      );
+      (u.uBoatWakeMeta.value as THREE.Vector4).set(
+        hull.engineThrottle,
+        hull.isSurfing ? 1.0 : 0.0,
+        hull.rudderAngleRad,
+        0.0
+      );
       if (dot3(hull.dir, focus) > 0.9) {
         relScratch.x = hull.dir.x - focus.x;
         relScratch.y = hull.dir.y - focus.y;

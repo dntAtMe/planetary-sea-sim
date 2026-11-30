@@ -409,32 +409,67 @@ const POST_FRAGMENT_SHADER = /* glsl */ `
 
       float moonVis = smoothstep(-0.08, 0.22, dot(uP, uMoonDir)) * (1.0 - sunDay * 0.85) * uMoonPhase;
       skyFillSum += viewTrans * vec3(0.03, 0.06, 0.13) * dR * moonVis * 0.00024;
+    }
 
-      // 1A. Visible Rain / Snow Squall Curtains & Visibility Fronts beneath dense storm cores!
-      if (belowCloudTop && alt < 135.0 && localPrecip > 0.34 && t > 14.0 && t < 1550.0) {
-        float localSnow = texture2D(uExtraWeatherTex, eqP).g;
-        float rainBand = smoothstep(0.34, 0.80, localPrecip) * (1.0 - smoothstep(105.0, 135.0, alt));
-        float streak = noise3(uP * 85.0 + vec3(0.0, alt * 0.015 + uSimTime * (0.24 - localSnow * 0.16), 0.0));
-        float squallVeil = smoothstep(0.52, 0.92, localPrecip) * (0.0018 + localSnow * 0.0014);
-        float rainDens = rainBand * (smoothstep(0.24, 0.78, streak) * 0.0021 + squallVeil);
-        float rSigma = rainDens * atmoDt;
-        float rStepT = exp(-rSigma);
-        vec3 rainCol = mix(vec3(0.02, 0.03, 0.05), mix(vec3(0.24, 0.29, 0.35), vec3(0.72, 0.78, 0.86), localSnow), sunDay);
-        rainScatter += rainTrans * rainCol * (1.0 - rStepT);
-        rainTrans *= rStepT;
-      }
+    // 1C. Dedicated High-Resolution Near-Surface Volumetric March for Sea-Fog Banks & Rain/Snow Curtains!
+    // Intersects the thin [PLANET_R, PLANET_R + 142m] marine layer so grazing helm rays sample at ~15-60m resolution
+    // instead of skipping thin 0-64m advection fog banks inside the coarse 12-step planetary atmosphere loop.
+    if (belowCloudTop) {
+      vec2 hitNear = intersectSphere(ro, rd, PLANET_R + 142.0);
+      if (hitNear.y > 0.0) {
+        float nStart = max(tStart, max(0.0, hitNear.x));
+        float nEnd = min(tEnd, min(hitNear.y, nStart + 1500.0));
+        if (nEnd > nStart + 2.0) {
+          const int NEAR_STEPS = 16;
+          float nDt = (nEnd - nStart) / float(NEAR_STEPS);
+          for (int j = 0; j < NEAR_STEPS; j++) {
+            float tN = nStart + (float(j) + ign) * nDt;
+            vec3 pN = ro + rd * tN;
+            float rN = length(pN);
+            float altN = max(0.0, rN - PLANET_R);
+            if (altN > 140.0) continue;
 
-      // 1B. Localized Marine Advection Sea-Fog Banks (warm air over cold Ekman upwelling water, 0..64m)!
-      if (belowCloudTop && alt < 68.0 && localSeaFog > 0.08 && t > 8.0 && t < 1400.0) {
-        float fogHeight = (1.0 - smoothstep(18.0, 64.0, alt)) * smoothstep(0.08, 0.65, localSeaFog);
-        float wisp = noise3(uP * 42.0 + vec3(uSimTime * 0.014, alt * 0.04, -uSimTime * 0.011));
-        float bankDens = fogHeight * (0.45 + 0.75 * smoothstep(0.22, 0.82, wisp)) * 0.0046;
-        float fSigma = bankDens * atmoDt;
-        float fStepT = exp(-fSigma);
-        vec3 fogCol = mix(vec3(0.025, 0.04, 0.065), vec3(0.68, 0.75, 0.82), sunDay);
-        fogCol = mix(fogCol, vec3(0.84, 0.54, 0.36), sunTwi * 0.55);
-        rainScatter += rainTrans * fogCol * (1.0 - fStepT);
-        rainTrans *= fStepT;
+            vec3 uN = pN / rN;
+            vec2 eqN = dirToEquirectUV(uN);
+            vec4 nearWx = texture2D(uWeatherTex, eqN);
+            vec4 nearTh = texture2D(uThermalTex, eqN);
+            float nearPrecip = nearWx.b;
+            float nearSeaFog = nearTh.b;
+            if (nearPrecip <= 0.34 && nearSeaFog <= 0.08) continue;
+
+            float sunDotN = dot(uN, uSunDir);
+            float sunDayN = smoothstep(-0.20, 0.24, sunDotN);
+            float sunTwiN = exp(-pow((sunDotN - 0.01) / 0.105, 2.0)) * smoothstep(-0.26, -0.10, sunDotN);
+
+            // Visible Rain / Snow Squall Curtains beneath dense storm cores
+            if (altN < 135.0 && nearPrecip > 0.34 && tN > 10.0) {
+              float localSnow = texture2D(uExtraWeatherTex, eqN).g;
+              float rainBand = smoothstep(0.34, 0.80, nearPrecip) * (1.0 - smoothstep(105.0, 135.0, altN));
+              float streak = noise3(uN * 85.0 + vec3(0.0, altN * 0.015 + uSimTime * (0.24 - localSnow * 0.16), 0.0));
+              float squallVeil = smoothstep(0.52, 0.92, nearPrecip) * (0.0018 + localSnow * 0.0014);
+              float rainDens = rainBand * (smoothstep(0.24, 0.78, streak) * 0.0021 + squallVeil);
+              float rSigma = rainDens * nDt;
+              float rStepT = exp(-rSigma);
+              vec3 rainCol = mix(vec3(0.02, 0.03, 0.05), mix(vec3(0.24, 0.29, 0.35), vec3(0.72, 0.78, 0.86), localSnow), sunDayN);
+              rainScatter += rainTrans * rainCol * (1.0 - rStepT);
+              rainTrans *= rStepT;
+            }
+
+            // Localized Marine Advection Sea-Fog & Arctic Sea Smoke Banks (0..64m)
+            if (altN < 68.0 && nearSeaFog > 0.08 && tN > 6.0) {
+              float fogHeight = (1.0 - smoothstep(18.0, 64.0, altN)) * smoothstep(0.08, 0.65, nearSeaFog);
+              float wisp = noise3(uN * 42.0 + vec3(uSimTime * 0.014, altN * 0.04, -uSimTime * 0.011));
+              float bankDens = fogHeight * (0.45 + 0.75 * smoothstep(0.22, 0.82, wisp)) * 0.0046;
+              float fSigma = bankDens * nDt;
+              float fStepT = exp(-fSigma);
+              vec3 fogCol = mix(vec3(0.025, 0.04, 0.065), vec3(0.68, 0.75, 0.82), sunDayN);
+              fogCol = mix(fogCol, vec3(0.84, 0.54, 0.36), sunTwiN * 0.55);
+              rainScatter += rainTrans * fogCol * (1.0 - fStepT);
+              rainTrans *= fStepT;
+            }
+            if (rainTrans < 0.02) break;
+          }
+        }
       }
     }
 

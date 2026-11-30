@@ -47,17 +47,19 @@ export class AtmosphereEngine {
       z: cosDecl * Math.cos(sunLonRad),
     });
 
-    // Moon orbits roughly opposite the Sun with slight inclination so night hemisphere has moonlit waves
-    const synodic = ((dayOfYear + h / 24) % 29.53) / 29.53;
-    const moonLonRad = sunLonRad + Math.PI * 0.92;
-    const moonDeclRad = -declRad * 0.45 + 10 * DEG2RAD;
+    // True synodic lunar orbit (29.53059 days) -> genuine Spring (New/Full) and Neap (Quarter) astronomical tides!
+    // Phase offset +12.5d keeps default midsummer day 172 near bright waxing gibbous for dramatic moonlit waves.
+    const synodic = (((dayOfYear + h / 24 + 12.5) % 29.53059) + 29.53059) % 29.53059 / 29.53059;
+    const moonLonRad = sunLonRad + synodic * Math.PI * 2;
+    const moonDeclRad = -declRad * 0.45 + 5.14 * DEG2RAD * Math.sin(synodic * Math.PI * 2);
     const cosMDecl = Math.cos(moonDeclRad);
     const moonDir: Vec3 = normalize3({
       x: cosMDecl * Math.sin(moonLonRad),
       y: Math.sin(moonDeclRad),
       z: cosMDecl * Math.cos(moonLonRad),
     });
-    const moonPhase = 0.74 + 0.24 * Math.sin(synodic * Math.PI * 2);
+    // Exact illuminated fraction [0 = New Moon, 0.5 = Quarter/Neap, 1.0 = Full Moon/Spring]
+    const moonPhase = 0.5 * (1.0 - Math.cos(synodic * Math.PI * 2));
 
     // Local solar & lunar elevation/azimuth at the viewer's focus point on the globe
     const frame = getTangentFrame(uFocus);

@@ -204,11 +204,11 @@ function evaluateSail(
   let liftSign = windSide;
 
   if (jibBacked) {
-    // Wind hits the leeward face of the clew held to windward: pushes bow off onto new tack
+    // Wind hits the windward-held clew face: aerodynamic lift + drag both push the bow leeward onto the new tack
     angleRad = windSide * sheetLimit;
     alphaRad = clamp(absAwa + sheetLimit, 0.05, 1.35);
     luff = 0.0;
-    liftSign = -windSide; // Reversed lift pushes bow away from wind
+    liftSign = windSide; // Same leeward cross-wind sign as normal flow; high alpha drag brakes while pushing bow off
   } else {
     const rawAlpha = absAwa - sheetLimit;
     if (rawAlpha > 0) {
@@ -307,14 +307,19 @@ export function computeSailAerodynamics(input: SailAeroInput): SailAeroResult {
   const vBoatRgt = dot3(vel3D, rgt);
   const vBoatUp = radialVel;
 
-  // Sample vertical wind shear profile at deck (2m), mid-sail (mainCeZ), and masthead (mastHeightM)
+  // Sample vertical wind shear profile at deck (2m), reefed mainsail CE, fixed jib/instrument height, and masthead
   const reefZFactor = REEF_CE_Z_FACTOR[mainReef];
   const mainCeZ = spec.mainCeZ * reefZFactor;
-  const mainSampleZ = Math.max(2.0, mainCeZ * Math.max(0.25, Math.abs(cosRoll)));
-  const mastSampleZ = Math.max(2.5, spec.mastHeightM * Math.max(0.25, Math.abs(cosRoll)));
+  const heelCos = Math.max(0.25, Math.abs(cosRoll));
+  const mainSampleZ = Math.max(2.0, mainCeZ * heelCos);
+  const instSampleZ = Math.max(2.0, spec.mainCeZ * heelCos);
+  const jibSampleZ = Math.max(2.0, spec.jibCeZ * heelCos);
+  const mastSampleZ = Math.max(2.5, spec.mastHeightM * heelCos);
 
   const wDeck = wind.sampleWindAtDir(dir, 2.0, simTimeSec);
-  const wMid = wind.sampleWindAtDir(dir, mainSampleZ, simTimeSec);
+  const wMainMid = wind.sampleWindAtDir(dir, mainSampleZ, simTimeSec);
+  const wJibMid = wind.sampleWindAtDir(dir, jibSampleZ, simTimeSec);
+  const wInst = wind.sampleWindAtDir(dir, instSampleZ, simTimeSec);
   const wTop = wind.sampleWindAtDir(dir, mastSampleZ, simTimeSec);
 
   // Convert wind samples into boat local tangent axes (fwd, rgt, up)
@@ -322,35 +327,43 @@ export function computeSailAerodynamics(input: SailAeroInput): SailAeroResult {
   const wDeckRgt = dot3(wDeck.vel3D, rgt);
   const wDeckUp = dot3(wDeck.vel3D, up);
 
-  const wMidFwd = dot3(wMid.vel3D, fwd);
-  const wMidRgt = dot3(wMid.vel3D, rgt);
-  const wMidUp = dot3(wMid.vel3D, up);
+  const wMainMidFwd = dot3(wMainMid.vel3D, fwd);
+  const wMainMidRgt = dot3(wMainMid.vel3D, rgt);
+  const wMainMidUp = dot3(wMainMid.vel3D, up);
+
+  const wJibMidFwd = dot3(wJibMid.vel3D, fwd);
+  const wJibMidRgt = dot3(wJibMid.vel3D, rgt);
+  const wJibMidUp = dot3(wJibMid.vel3D, up);
+
+  const wMidFwd = dot3(wInst.vel3D, fwd);
+  const wMidRgt = dot3(wInst.vel3D, rgt);
+  const wMidUp = dot3(wInst.vel3D, up);
 
   const wTopFwd = dot3(wTop.vel3D, fwd);
   const wTopRgt = dot3(wTop.vel3D, rgt);
   const wTopUp = dot3(wTop.vel3D, up);
 
-  // True wind telemetry at mid-sail height
+  // True wind telemetry at fixed un-reefed mid-rig height (invariant to reef state)
   const twsMs = Math.hypot(wMidFwd, wMidRgt);
   const twaRad = twsMs > 0.05 ? Math.atan2(-wMidRgt, -wMidFwd) : 0;
 
-  // Weighted wind across sail span (65% mid-sail, 20% upper masthead, 15% deck) for Mainsail
-  const wMainFwd = wMidFwd * 0.65 + wTopFwd * 0.20 + wDeckFwd * 0.15;
-  const wMainRgt = wMidRgt * 0.65 + wTopRgt * 0.20 + wDeckRgt * 0.15;
-  const wMainUp = wMidUp * 0.65 + wTopUp * 0.20 + wDeckUp * 0.15;
+  // Weighted wind across sail span (65% reefed mid-sail, 20% upper masthead, 15% deck) for Mainsail
+  const wMainFwd = wMainMidFwd * 0.65 + wTopFwd * 0.20 + wDeckFwd * 0.15;
+  const wMainRgt = wMainMidRgt * 0.65 + wTopRgt * 0.20 + wDeckRgt * 0.15;
+  const wMainUp = wMainMidUp * 0.65 + wTopUp * 0.20 + wDeckUp * 0.15;
 
-  // Weighted wind for Jib (slightly lower CE: 60% mid-sail, 30% deck, 10% masthead)
-  const wJibFwd = wMidFwd * 0.60 + wDeckFwd * 0.30 + wTopFwd * 0.10;
-  const wJibRgt = wMidRgt * 0.60 + wDeckRgt * 0.30 + wTopRgt * 0.10;
-  const wJibUp = wMidUp * 0.60 + wDeckUp * 0.30 + wTopUp * 0.10;
+  // Weighted wind for Jib (independent of mainsail reef state: 60% jib CE, 30% deck, 10% masthead)
+  const wJibFwd = wJibMidFwd * 0.60 + wDeckFwd * 0.30 + wTopFwd * 0.10;
+  const wJibRgt = wJibMidRgt * 0.60 + wDeckRgt * 0.30 + wTopRgt * 0.10;
+  const wJibUp = wJibMidUp * 0.60 + wDeckUp * 0.30 + wTopUp * 0.10;
 
   // Displaced Centers of Effort in world-aligned boat axes (accounting for heel & pitch)
-  const mainRx = spec.mainCeX * cosPitch - mainCeZ * sinPitch;
+  const mainRx = spec.mainCeX * cosPitch - mainCeZ * cosRoll * sinPitch;
   const mainRy = mainCeZ * sinRoll;
   const mainRz = mainCeZ * cosRoll * cosPitch + spec.mainCeX * sinPitch;
 
   const jibCeZ = spec.jibCeZ;
-  const jibRx = spec.jibCeX * cosPitch - jibCeZ * sinPitch;
+  const jibRx = spec.jibCeX * cosPitch - jibCeZ * cosRoll * sinPitch;
   const jibRy = jibCeZ * sinRoll;
   const jibRz = jibCeZ * cosRoll * cosPitch + spec.jibCeX * sinPitch;
 
@@ -385,7 +398,7 @@ export function computeSailAerodynamics(input: SailAeroInput): SailAeroResult {
     yawVel
   );
 
-  // Unheeled mid-sail apparent wind telemetry (for masthead/instrument display)
+  // Unheeled fixed-height apparent wind telemetry (for masthead/instrument display)
   const awInstFwd = wMidFwd - vBoatFwd;
   const awInstRgt = wMidRgt - vBoatRgt;
   const awsMs = Math.hypot(awInstFwd, awInstRgt);

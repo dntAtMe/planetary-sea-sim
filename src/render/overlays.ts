@@ -399,7 +399,7 @@ export function createOverlaySystem(sim: SeaSimulation): OverlaySystem {
         buoy.root.quaternion.copy(_qBasis).multiply(_qLocal);
 
         const appRad = (b.apparentWindDeg * Math.PI) / 180;
-        buoy.vanePivot.rotation.y = appRad - b.yaw;
+        buoy.vanePivot.rotation.y = -appRad - b.yaw;
 
         const nightBoost = 1.0 - atmo.daylight * 0.78;
         const cycle = simInst.simTimeSec % 3.2;

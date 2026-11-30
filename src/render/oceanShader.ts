@@ -156,11 +156,16 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
     vec3 north = normalize(cross(u, east));
     vec3 south = -north;
 
-    // Surface current vector (Baltic basin circulation + coastal outflow + Ekman wind drift)
-    // Used for Wave-Current Interaction ("Wind Against Tide" opposing current steepening!)
+    // Surface current vector (Baltic basin circulation + coastal outflow + ±25° hemisphere Ekman wind drift)
+    // Matched 1:1 with CPU OceanWaveEngine.sampleCurrentAtDir for Wave-Current Interaction!
     vec3 wTan = normalize(uWindDir3D - dot(uWindDir3D, u) * u + vec3(0.0001));
-    float ekSpd = uFocusWindMs * 0.024 * smoothstep(1.0, 12.0, depth);
-    vec3 cur3D = east * geo.b + south * geo.a + wTan * ekSpd;
+    float hemiSign = u.y >= 0.0 ? 1.0 : -1.0;
+    vec3 wRight = normalize(cross(wTan, u) + vec3(0.0001));
+    // Rotate wind vector +25° right in NH (-25° left in SH): cos(25°)=0.9063, sin(25°)=0.4226
+    vec3 ekDir = normalize(wTan * 0.9063 + wRight * (0.4226 * hemiSign));
+    float localWindEst = mix(uFocusWindMs, texture2D(uWeatherTex, uv).a * 24.0, smoothstep(0.05, 0.24, angFromFocus));
+    float ekSpd = localWindEst * 0.026 * smoothstep(1.0, 12.0, depth);
+    vec3 cur3D = east * geo.b + south * geo.a + ekDir * ekSpd;
 
     // Snell's Law Coastal Bathymetric Refraction
     float refractBlend = smoothstep(42.0, 3.0, depth) * 0.78;
@@ -205,18 +210,26 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
         amp *= clamp(1.0 + oppCurrent * 0.42, 0.78, 1.48);
         Q *= clamp(1.0 + oppCurrent * 0.65, 0.72, 1.52);
 
+        // Prevent steep Gerstner horizontal loops from self-intersecting in shallow shoaling water
+        Q *= mix(0.42, 1.0, smoothstep(0.6, 6.5, depth));
+
+        // WKB Snell's Law refracted cross-shore phase shift (1:1 matched to CPU OceanWaveEngine!)
+        float refractPhaseShift = 0.0;
         if (refractBlend > 0.01 && length(nShore) > 0.5) {
           float alignShore = dot(tVec, nShore);
           amp *= 0.35 + 0.65 * smoothstep(-0.45, 0.35, alignShore);
+          if (geo.g < 0.0 && geo.g > -120.0 && alignShore > 0.0) {
+            float sNorm = clamp(-geo.g / 120.0, 0.0, 1.0);
+            float refractDist = 18.0 * (1.0 - sNorm) * (1.0 - sNorm);
+            float longWaveRefract = clamp(0.18 / max(k, 0.03), 0.35, 1.85);
+            refractPhaseShift = k * refractDist * longWaveRefract * smoothstep(0.0, 0.38, alignShore);
+          }
           vec3 refMix = mix(tVec, nShore, refractBlend);
           float refLen = length(refMix);
           if (refLen > 0.05) tVec = refMix / refLen;
         }
 
-        // Prevent steep Gerstner horizontal loops from self-intersecting in shallow shoaling water
-        Q *= mix(0.42, 1.0, smoothstep(0.6, 6.5, depth));
-
-        float theta = k * PLANET_R * dot(d, du) + phase;
+        float theta = k * PLANET_R * dot(d, du) + phase + refractPhaseShift;
         float s = sin(theta);
         float c = cos(theta);
 
@@ -369,6 +382,7 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
   uniform vec3 uBoatPos;
   uniform vec3 uBoatFwd;
   uniform float uBoatSpeedMs;
+  uniform vec4 uBoatDims;
   uniform vec3 uBuoyPos;
 
   vec2 dirToEquirectUV(vec3 u) {
@@ -610,11 +624,13 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     vec3 bodyLit = waterBody * troughAO * (ambientSky * 0.92 + sunCol * (0.10 + 0.20 * NdotL) * cloudShadow + moonCol * 0.24);
 
     // Shallow-Water Seabed Refraction, Animated Caustics & Exact Hardware-Depth Shore/Seawall Contact!
+    // Strictly gated to uCamAltitude < 640m (inside Pass 1A's 680m update cutoff) so stale frames are never sampled.
     float contactWaterThick = 99.0;
     vec3 contactBedCol = bodyLit;
     float hasContactSample = 0.0;
+    float seabedAltFade = 1.0 - smoothstep(480.0, 640.0, uCamAltitude);
 
-    if (orbitBlend < 0.65 && (depthM < 16.5 || dist < 280.0)) {
+    if (seabedAltFade > 0.01 && (depthM < 16.5 || dist < 280.0)) {
       vec2 screenUV = gl_FragCoord.xy / max(uResolution, vec2(1.0));
       float rawBedZ = texture2D(uSeabedDepthTex, screenUV).r;
       if (rawBedZ < 0.9999) {
@@ -644,7 +660,7 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
 
           // Physical Beer-Lambert RGB underwater light absorption
           vec3 waterTrans = exp(-safeThick * vec3(0.38, 0.14, 0.11));
-          bodyLit = mix(bodyLit, bedCol * waterTrans + bodyLit * (vec3(1.0) - waterTrans), (1.0 - orbitBlend) * 0.92);
+          bodyLit = mix(bodyLit, bedCol * waterTrans + bodyLit * (vec3(1.0) - waterTrans), seabedAltFade * 0.92);
         }
       }
     }
@@ -705,12 +721,19 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
       vec2 bufUV = seaCoord / uFoamSpanM + 0.5;
       float persistentFresh = 0.0;
       float persistentLingering = 0.0;
+      float persistentWakeTurb = 0.0;
       if (bufUV.x > 0.02 && bufUV.x < 0.98 && bufUV.y > 0.02 && bufUV.y < 0.98) {
         vec3 pFoam = texture2D(uFoamBufferTex, bufUV).rgb;
         float bufEdge = smoothstep(0.02, 0.10, bufUV.x) * smoothstep(0.98, 0.90, bufUV.x)
                       * smoothstep(0.02, 0.10, bufUV.y) * smoothstep(0.98, 0.90, bufUV.y);
         persistentFresh = clamp(pFoam.r * (0.55 + 0.65 * foamBody), 0.0, 1.0) * bufEdge;
         persistentLingering = clamp(pFoam.g * (0.42 + 0.88 * foamLace), 0.0, 0.85) * bufEdge;
+        persistentWakeTurb = pFoam.b * bufEdge;
+      }
+
+      // Turbulent aerated wake slicks gently brighten submerged turquoise bubble scatter beneath the wake!
+      if (persistentWakeTurb > 0.02) {
+        color += vec3(0.04, 0.11, 0.13) * persistentWakeTurb * (0.35 + 0.65 * daylight) * (1.0 - orbitBlend);
       }
 
       float windFoamEnable = smoothstep(4.5, 16.5, localWindMs) * (0.55 + 0.65 * waveGroupMask);
@@ -752,17 +775,22 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
 
       float splashFoam = vImpulseFoam * smoothstep(0.14, 0.56, foamLace * 0.65 + foamBubbles * 0.55) * 0.95;
 
-      // Instant crisp sailboat bow/hull collar (lingering wake tail comes from persistent GPU buffer!)
+      // Instant crisp sailboat bow/hull collar scaled to active boat class LOA, Beam & heel!
       float boatWake = 0.0;
       vec3 relBoat = vWorldPos - uBoatPos;
       float boatDist = length(relBoat);
-      if (boatDist < 16.0) {
+      if (boatDist < 18.0) {
+        float halfLoa = max(uBoatDims.x, 2.5);
+        float halfBeam = max(uBoatDims.y, 0.9);
         vec3 boatFwd = normalize(uBoatFwd);
         vec3 boatRight = normalize(cross(boatFwd, U));
         float along = dot(relBoat, boatFwd);
-        float across = abs(dot(relBoat, boatRight));
-        float hullRing = exp(-pow((boatDist - 2.6) / 1.3, 2.0)) * 0.68;
-        float bowWave = exp(-pow((along - 3.6) / 1.7, 2.0) - pow(across / 1.8, 2.0)) * clamp(uBoatSpeedMs / 2.2, 0.2, 1.0);
+        float signedAcross = dot(relBoat, boatRight);
+        float across = abs(signedAcross);
+        float ellipR = length(vec2(along / (halfLoa * 0.94), signedAcross / (halfBeam * 1.15)));
+        float hullRing = exp(-pow((ellipR - 1.0) / 0.30, 2.0)) * 0.68;
+        float bowWave = exp(-pow((along - halfLoa * 0.84) / (halfLoa * 0.36), 2.0) - pow(across / (halfBeam * 1.18), 2.0))
+                      * clamp(uBoatSpeedMs / 2.2, 0.2, 1.1);
         boatWake = max(hullRing, bowWave) * (0.55 + 0.65 * foamBubbles);
       }
 
@@ -858,6 +886,7 @@ export function createOceanSystem(geoTexture: THREE.DataTexture, _sim: SeaSimula
       uBoatPos: { value: new THREE.Vector3(0, 0, 0) },
       uBoatFwd: { value: new THREE.Vector3(0, 0, -1) },
       uBoatSpeedMs: { value: 0.0 },
+      uBoatDims: { value: new THREE.Vector4(3.75, 1.28, 0.0, 0.0) },
       uBuoyPos: { value: new THREE.Vector3(0, 0, 0) },
     },
   });
@@ -997,6 +1026,7 @@ export function createOceanSystem(geoTexture: THREE.DataTexture, _sim: SeaSimula
       u.uCloudSpin.value = cloudSpinRad;
 
       const hull = simInst.getTestHullState();
+      const spec = simInst.getBoatSpec();
       const rHull = PLANET_RADIUS + hull.alt;
       u.uBoatPos.value.set(hull.dir.x * rHull, hull.dir.y * rHull, hull.dir.z * rHull);
       const hf = getTangentFrame(hull.dir);
@@ -1008,6 +1038,12 @@ export function createOceanSystem(geoTexture: THREE.DataTexture, _sim: SeaSimula
         hf.east.z * sh + hf.north.z * ch
       ).normalize();
       u.uBoatSpeedMs.value = hull.speedThroughWaterKnots * 0.514444;
+      (u.uBoatDims.value as THREE.Vector4).set(
+        spec.loaM * 0.5,
+        spec.beamM * 0.5,
+        hull.roll,
+        (hull.leewayDeg * Math.PI) / 180
+      );
 
       const buoy = simInst.getBuoyState();
       const rBuoy = PLANET_RADIUS + buoy.alt;

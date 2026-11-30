@@ -352,9 +352,9 @@ export class LightningEngine {
           r = eyeR * (1.08 + this.rng() * 1.45);
           az = this.rng() * Math.PI * 2;
         } else if (this.rng() < 0.76) {
-          // Along the trailing Cold Front cumulonimbus arc (matches PlanetaryPressureField geometry)
+          // Along the live trailing Cold Front cumulonimbus arc (matches occluding PlanetaryPressureField geometry!)
           r = 0.09 + this.rng() * 0.48;
-          const coldAz = h > 0 ? (196 + r * 68) * DEG2RAD : (344 - r * 68) * DEG2RAD;
+          const coldAz = pressure.getColdFrontAzimuthRad(cyclone, r);
           const crossJitter = ((this.rng() - 0.5) * 0.10) / Math.max(r, 0.08);
           az = coldAz + crossJitter;
         } else {

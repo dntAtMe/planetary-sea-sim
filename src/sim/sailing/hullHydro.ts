@@ -147,7 +147,13 @@ export function computeHullHydrodynamics(input: HullHydroInput): HullHydroResult
   let buoyMy = 0; // Pitch torque from 10 stations (+ = bow up)
   let minJacobian = 1.0;
 
-  const hEmerg = clamp(spec.freeboardM * 0.58, 0.36, 0.78);
+  let totalWaterplaneArea = 0;
+  for (let i = 0; i < spec.hullStations.length; i++) {
+    totalWaterplaneArea += spec.hullStations[i].area;
+  }
+  // Exact physical equilibrium immersion depth: when a station rises above the surface by more than eqSub,
+  // buoyancy reaches zero (1.0g free fall), never pulling downward with artificial suction.
+  const eqSub = spec.massKg / (RHO_WATER * Math.max(totalWaterplaneArea, 1.0));
   const invR = 1.0 / PLANET_RADIUS;
 
   for (let i = 0; i < spec.hullStations.length; i++) {
@@ -197,11 +203,11 @@ export function computeHullHydrodynamics(input: HullHydroInput): HullHydroResult
     const deltaSub = surf.height - zStation;
 
     const kBuoy = RHO_WATER * G * area;
-    const fStatic = kBuoy * clamp(deltaSub, -hEmerg, spec.freeboardM * 1.45);
+    const fStatic = kBuoy * clamp(deltaSub, -eqSub, spec.freeboardM * 1.45);
 
-    // Station vertical velocity relative to local wave orbital vertical velocity
+    // Station vertical velocity relative to local wave orbital vertical velocity (zero damping once airborne!)
     const vStUp = radialVel + pitchVel * st.x - rollVel * st.y;
-    const wetMask = smoothstep(-hEmerg, 0.06, deltaSub);
+    const wetMask = smoothstep(-eqSub, 0.04, deltaSub);
     const fDamp = (surf.orbitalUp - vStUp) * (RHO_WATER * 1.65 * area) * wetMask;
 
     const fzStation = fStatic + fDamp;
@@ -304,21 +310,22 @@ export function computeHullHydrodynamics(input: HullHydroInput): HullHydroResult
 
   const skinDragMag = 0.5 * RHO_WATER * absVFwd * absVFwd * effWettedArea * cf * 1.18;
 
-  // Delft-inspired Froude wave-making residuary resistance:
+  // Delft-inspired C1-continuous Froude wave-making residuary resistance:
   // Rises steeply across Fn = 0.32..0.44 (displacement hull-speed wall),
-  // then breaks free onto a flat planing slope when planingLiftFactor is high!
+  // then transitions smoothly onto a flat planing slope when planingLiftFactor is high!
   const dispWeight = spec.massKg * G;
   let residuaryRatio: number;
   if (froude <= 0.44) {
-    // Classic rapid displacement rise: ~0.006 at Fn=0.28, ~0.022 at Fn=0.36, ~0.048 at Fn=0.43
+    // Classic rapid displacement rise: ~0.006 at Fn=0.28, ~0.022 at Fn=0.36, ~0.039 at Fn=0.44
     residuaryRatio = 0.0022 * Math.pow(froude / 0.22, 4.15);
   } else {
-    // Beyond primary hull-speed hump: heavy displacement hulls hit a steep wave-making wall,
-    // while planing sportboats break over the bow wave onto a flat planing drag slope!
-    const humpVal = 0.0022 * Math.pow(0.44 / 0.22, 4.15); // ~0.039
+    // C1-continuous continuation past primary hull-speed hump (zero step discontinuity at Fn = 0.44)
+    const humpVal = 0.0022 * Math.pow(0.44 / 0.22, 4.15); // ~0.0391
+    const humpSlope = (4.15 / 0.44) * humpVal; // exact derivative at Fn = 0.44 (~0.369)
     const excess = froude - 0.44;
-    const dispContinuation = humpVal + excess * (0.95 + excess * 3.4);
-    const planingCurve = humpVal * (1.28 + excess * 0.42);
+    const dispContinuation = humpVal + excess * (humpSlope + excess * 2.8);
+    // Planing hull crests the hump smoothly and flattens onto low-slope hydrodynamic lift
+    const planingCurve = humpVal + humpSlope * Math.tanh(excess * 1.6) * 0.24 + excess * 0.024;
     const planeBlend = clamp(spec.planingLiftFactor * 1.18, 0, 0.94);
     residuaryRatio = dispContinuation * (1.0 - planeBlend) + planingCurve * planeBlend;
   }
