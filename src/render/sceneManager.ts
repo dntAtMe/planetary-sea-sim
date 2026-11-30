@@ -8,10 +8,12 @@ import { createFoamAdvectionBuffer, FoamAdvectionBuffer } from './foamBuffer';
 import { createOverlaySystem, OverlayFlags, OverlaySystem } from './overlays';
 import { createWorldLandmarksSystem, WorldLandmarksSystem } from './worldLandmarks';
 import { StormAudioEngine } from './stormAudio';
+import { ExposureTintMode, MotionDebugMode, MotionDebugSystem } from './motionDebugPass';
 import { clamp } from '../sim/noise';
 import { PLANET_RADIUS, getTangentFrame, normalize3 } from '../sim/planetMath';
 import { Vec3 } from '../sim/types';
 
+export type { ExposureTintMode, MotionDebugMode };
 export type CameraMode = 'orbit' | 'hull' | 'helm' | 'fly' | 'clouds' | 'stratosphere' | 'planet';
 export type InteractionTool = 'look' | 'splash' | 'drifter' | 'probe';
 
@@ -29,6 +31,8 @@ export class SceneManager {
   private lastThermalTexVersion = -1;
   private readonly foamBuffer: FoamAdvectionBuffer;
   public readonly audio: StormAudioEngine;
+  public readonly motionDebug: MotionDebugSystem;
+  private pendingSnapshot = false;
   private readonly spaceSky: SpaceSkySystem;
   private readonly ocean: OceanSystem;
   private readonly terrain: TerrainSystem;
@@ -210,6 +214,7 @@ export class SceneManager {
     this.landmarks = createWorldLandmarksSystem(sim);
     this.overlays = createOverlaySystem(sim);
     this.atmospherePass = createAtmospherePostPass();
+    this.motionDebug = new MotionDebugSystem(bufW, bufH);
 
     this.scene.add(this.spaceSky.mesh);
     this.scene.add(this.ocean.mesh);
@@ -261,6 +266,7 @@ export class SceneManager {
       this.bufHeight = bufH;
       this.seabedTarget.setSize(bufW, bufH);
       this.sceneTarget.setSize(bufW, bufH);
+      this.motionDebug.resize(bufW, bufH);
     });
 
     canvas.addEventListener('pointerdown', (e) => {
@@ -359,6 +365,15 @@ export class SceneManager {
       else if (e.code === 'KeyT') { yc.autoTrim = !yc.autoTrim; }
       else if (e.code === 'KeyV') {
         this.setCameraMode(this.cameraMode === 'helm' ? 'hull' : 'helm');
+      } else if (e.code === 'F8') {
+        e.preventDefault();
+        this.motionDebug.setMode(this.motionDebug.mode === 'off' ? 'split' : 'off');
+      } else if (e.code === 'F9') {
+        e.preventDefault();
+        this.requestSnapshotPng();
+      } else if (e.code === 'F10') {
+        e.preventDefault();
+        this.motionDebug.clear();
       }
 
       if (e.code === 'Space') {
@@ -408,10 +423,16 @@ export class SceneManager {
     const ll = this.sim.getFocusLatLon();
     this.planetOrbitLon = (ll.lon * Math.PI) / 180;
     this.planetOrbitLat = (ll.lat * Math.PI) / 180;
+    this.motionDebug.clear();
+  }
+
+  public requestSnapshotPng(): void {
+    this.pendingSnapshot = true;
   }
 
   public setCameraMode(mode: CameraMode): void {
     this.cameraMode = mode;
+    this.motionDebug.clear();
     if (mode === 'orbit') {
       this.targetOrbitDistance = 42;
       this.pitchRad = 0.20;
@@ -822,7 +843,34 @@ export class SceneManager {
       this.thermalTexture,
       this.cloudSpinRad
     );
-    this.renderer.setRenderTarget(null);
-    this.renderer.render(this.atmospherePass.scene, this.atmospherePass.camera);
+    if (this.motionDebug.isActive()) {
+      this.renderer.setRenderTarget(this.motionDebug.liveFrameTarget);
+      this.renderer.render(this.atmospherePass.scene, this.atmospherePass.camera);
+      this.motionDebug.renderComposite(
+        this.renderer,
+        this.sim,
+        this.camera,
+        safeDt,
+        simVisualDt,
+        camAlt
+      );
+    } else {
+      this.renderer.setRenderTarget(null);
+      this.renderer.render(this.atmospherePass.scene, this.atmospherePass.camera);
+    }
+
+    if (this.pendingSnapshot) {
+      this.pendingSnapshot = false;
+      try {
+        const dataUrl = this.renderer.domElement.toDataURL('image/png');
+        const link = document.createElement('a');
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        link.download = `baltic-motion-${this.motionDebug.mode}-${stamp}.png`;
+        link.href = dataUrl;
+        link.click();
+      } catch {
+        // Ignore if browser blocks programmatic download
+      }
+    }
   }
 }

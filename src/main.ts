@@ -15,6 +15,7 @@ function bootstrap(): void {
   (window as unknown as Record<string, unknown>).__balticSim = {
     sim,
     sceneManager,
+    motionDebug: sceneManager.motionDebug,
   };
 
   let lastTime = performance.now();

@@ -779,3 +779,101 @@ input[type='range']::-webkit-slider-thumb {
 @media (max-width: 1024px) {
   .controls-hint, .buoy-card { display: none; }
 }
+
+/* Motion Debug Split-View Headers & Legend Overlay */
+.mdebug-split-headers {
+  position: fixed;
+  top: 72px;
+  left: 0;
+  right: 0;
+  display: none;
+  pointer-events: none;
+  z-index: 12;
+}
+
+.mdebug-split-headers.visible {
+  display: block;
+}
+
+.mdebug-pane-tag {
+  position: fixed;
+  top: 72px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  background: rgba(7, 13, 22, 0.72);
+  border: 1px solid rgba(110, 210, 255, 0.25);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  backdrop-filter: blur(8px);
+}
+
+.mdebug-pane-tag.left {
+  left: 25%;
+  transform: translateX(-50%);
+}
+
+.mdebug-pane-tag.right {
+  left: 75%;
+  transform: translateX(-50%);
+}
+
+.mdebug-legend-bar {
+  position: fixed;
+  bottom: 86px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: none;
+  align-items: center;
+  gap: 14px;
+  padding: 5px 12px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-secondary);
+  pointer-events: none;
+  z-index: 14;
+  white-space: nowrap;
+}
+
+.mdebug-legend-bar.visible {
+  display: flex;
+}
+
+.mdebug-legend-items {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.mdebug-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.mdebug-dot::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.mdebug-dot.cyan { color: #7dd3fc; }
+.mdebug-dot.cyan::before { background: #38bdf8; box-shadow: 0 0 6px #38bdf8; }
+
+.mdebug-dot.gold { color: #fcd34d; }
+.mdebug-dot.gold::before { background: #f5b430; box-shadow: 0 0 6px #f5b430; }
+
+.mdebug-dot.emerald { color: #6ee7b7; }
+.mdebug-dot.emerald::before { background: #34d399; box-shadow: 0 0 6px #34d399; }
+
+.mdebug-dot.red { color: #fca5a5; }
+.mdebug-dot.red::before { background: #ff3a3a; box-shadow: 0 0 6px #ff3a3a; }
+.mdebug-dot.red.alert { color: #ff5555; font-weight: 700; }
+
+.mdebug-meta {
+  color: var(--text-muted);
+}
+

@@ -1,5 +1,5 @@
 import { SeaSimulation } from '../sim/seaSimulation';
-import { CameraMode, InteractionTool, SceneManager } from '../render/sceneManager';
+import { CameraMode, InteractionTool, MotionDebugMode, SceneManager } from '../render/sceneManager';
 import { BALTIC_PRESETS } from '../sim/balticGeography';
 import { BoatClassId, ReefLevel } from '../sim/sailing/boatSpecs';
 import { AutopilotMode } from '../sim/sailing/yachtPhysics';
@@ -311,6 +311,35 @@ export class NauticalHud {
               </div>
             </div>
 
+            <!-- Motion Debug: Long Exposure & Rapid Reversals (F8) -->
+            <div class="section">
+              <div class="section-header">
+                <span>Motion Debug (F8)</span>
+                <span class="control-val" id="val-mdebug-status">Off</span>
+              </div>
+              <div class="btn-group">
+                <button class="chip-btn mdebug-btn active" data-md="off">Off</button>
+                <button class="chip-btn mdebug-btn" data-md="split" title="Split View: Left = Long Exposure | Right = 3D Skeleton Trails + Red Reversals">Split View</button>
+                <button class="chip-btn mdebug-btn" data-md="exposure" title="Full-screen ping-pong long exposure (great for clouds & wave crests)">Exposure</button>
+                <button class="chip-btn mdebug-btn" data-md="trails" title="Full-screen 3D skeleton trails & rapid reversals over dimmed scene">Trails</button>
+              </div>
+              <div class="control-row">
+                <div class="control-label-line">
+                  <span>Exposure Window</span>
+                  <span class="control-val" id="val-exposure">1.2s</span>
+                </div>
+                <input type="range" id="inp-exposure" min="0.3" max="6.0" step="0.1" value="1.2" />
+              </div>
+              <div class="toggle-row" id="tog-chromatic-exp" title="Tint aging frames cool blue -> warm amber so cloud & wave drift direction is obvious in 1 image">
+                <span>Chromatic Time-Tint (Clouds/Waves)</span>
+                <div class="toggle-switch" id="sw-chromatic-exp"></div>
+              </div>
+              <div class="btn-group">
+                <button class="chip-btn" id="btn-mdebug-clear" title="Clear accumulated exposure & motion trail history (F10)">Clear (F10)</button>
+                <button class="chip-btn" id="btn-mdebug-snap" title="Download current view as a PNG snapshot (F9)">Save PNG (F9)</button>
+              </div>
+            </div>
+
           </div>
         </div>
       </div>
@@ -439,7 +468,25 @@ export class NauticalHud {
         <div class="dock-divider"></div>
         <button class="dock-btn warm" id="btn-cross-sea" title="Shift wind +75° while retaining old swell to create cross-seas">Cross-Sea +75°</button>
         <button class="dock-btn active" id="btn-sails-toggle" title="Toggle test hull mainsail hoist / bare poles">Sails: Up</button>
+        <button class="dock-btn" id="btn-mdebug-dock" title="Toggle Split-View Long Exposure + Motion Trails + Reversals (F8)">Long Exp</button>
         <button class="dock-btn" id="btn-clear-drifters" title="Clear dropped drift markers">Clear</button>
+      </div>
+
+      <!-- Motion Debug Split-View Labels & Legend (visible only when Motion Debug is active) -->
+      <div class="mdebug-split-headers" id="mdebug-split-headers">
+        <div class="mdebug-pane-tag left" id="mdebug-left-tag">Game render + long exposure</div>
+        <div class="mdebug-pane-tag right" id="mdebug-right-tag">Motion trails + rapid reversals</div>
+      </div>
+
+      <div class="hud-panel mdebug-legend-bar" id="mdebug-legend-bar">
+        <span class="mdebug-meta" id="mdebug-meta-left">60 fps · 1.2s exposure</span>
+        <span class="mdebug-legend-items">
+          <span class="mdebug-dot cyan">Hull</span>
+          <span class="mdebug-dot gold">Rig/Sails</span>
+          <span class="mdebug-dot emerald">Water/Wind</span>
+          <span class="mdebug-dot red" id="mdebug-rev-label">Reversals: 0</span>
+        </span>
+        <span class="mdebug-meta" id="mdebug-meta-time">0:00.00</span>
       </div>
 
       <div class="hud-panel controls-hint" id="tool-hint">
@@ -450,6 +497,8 @@ export class NauticalHud {
     const ids = [
       'tele-coords', 'tele-alt', 'tele-time', 'tele-wind', 'tele-waves', 'tele-fetch', 'tele-current', 'tele-temp',
       'val-time', 'val-wx-regime', 'val-wind-spd', 'val-beaufort', 'val-wind-dir', 'val-lee', 'val-thermal', 'val-pwat', 'val-sealevel', 'val-clouds', 'val-haze',
+      'val-mdebug-status', 'val-exposure', 'sw-chromatic-exp', 'btn-mdebug-dock',
+      'mdebug-split-headers', 'mdebug-left-tag', 'mdebug-right-tag', 'mdebug-legend-bar', 'mdebug-meta-left', 'mdebug-rev-label', 'mdebug-meta-time',
       'chart-loc-label', 'chart-storm-counts',
       'h-stw', 'h-sog', 'h-vmg', 'h-awa', 'h-aws', 'h-heel', 'h-ukc', 'h-lwy',
       'sail-advice', 'sail-trim-panel', 'btn-toggle-trim', 'btn-auto-trim', 'btn-jib-furl',
@@ -468,6 +517,7 @@ export class NauticalHud {
     this.inputs.windSpd = this.root.querySelector('#inp-wind-spd') as HTMLInputElement;
     this.inputs.clouds = this.root.querySelector('#inp-clouds') as HTMLInputElement;
     this.inputs.haze = this.root.querySelector('#inp-haze') as HTMLInputElement;
+    this.inputs.exposure = this.root.querySelector('#inp-exposure') as HTMLInputElement;
     this.inputs.mainSheet = this.root.querySelector('#inp-main-sheet') as HTMLInputElement;
     this.inputs.jibSheet = this.root.querySelector('#inp-jib-sheet') as HTMLInputElement;
     this.inputs.engine = this.root.querySelector('#inp-engine') as HTMLInputElement;
@@ -826,6 +876,32 @@ export class NauticalHud {
       this.sceneMgr.overlayFlags.showCurrentGrid = !this.sceneMgr.overlayFlags.showCurrentGrid;
       this.els['sw-current-grid'].classList.toggle('on', this.sceneMgr.overlayFlags.showCurrentGrid);
     });
+
+    this.root.querySelectorAll('.mdebug-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = (btn as HTMLElement).dataset.md as MotionDebugMode;
+        this.sceneMgr.motionDebug.setMode(mode);
+      });
+    });
+    this.root.querySelector('#btn-mdebug-dock')?.addEventListener('click', () => {
+      const md = this.sceneMgr.motionDebug;
+      md.setMode(md.mode === 'off' ? 'split' : 'off');
+    });
+    this.inputs.exposure.addEventListener('input', () => {
+      const sec = parseFloat(this.inputs.exposure.value);
+      this.sceneMgr.motionDebug.setExposureSec(sec);
+    });
+    this.root.querySelector('#tog-chromatic-exp')?.addEventListener('click', () => {
+      const md = this.sceneMgr.motionDebug;
+      const next = md.tintMode === 'chromatic' ? 'natural' : 'chromatic';
+      md.setTintMode(next);
+    });
+    this.root.querySelector('#btn-mdebug-clear')?.addEventListener('click', () => {
+      this.sceneMgr.motionDebug.clear();
+    });
+    this.root.querySelector('#btn-mdebug-snap')?.addEventListener('click', () => {
+      this.sceneMgr.requestSnapshotPng();
+    });
   }
 
   private syncCameraChips(): void {
@@ -1041,6 +1117,38 @@ export class NauticalHud {
         );
       }
       this.els['probe-list'].innerHTML = rows.join('');
+    }
+
+    // Sync Motion Debug (Long Exposure & Rapid Reversals) HUD & Split-View Legend Overlay
+    const md = this.sceneMgr.motionDebug.getTelemetry();
+    const mdActive = md.mode !== 'off';
+    const modeLabels: Record<MotionDebugMode, string> = {
+      off: 'Off',
+      split: 'Split View',
+      exposure: 'Exposure',
+      trails: 'Trails',
+    };
+    this.els['val-mdebug-status'].textContent = mdActive
+      ? `${modeLabels[md.mode]} · ${md.activeReversalCount} rev`
+      : 'Off';
+    this.els['val-exposure'].textContent = `${md.exposureSec.toFixed(1)}s`;
+    this.els['sw-chromatic-exp'].classList.toggle('on', md.tintMode === 'chromatic');
+    this.els['btn-mdebug-dock'].classList.toggle('active', mdActive);
+    this.root.querySelectorAll('.mdebug-btn').forEach((b) => {
+      b.classList.toggle('active', (b as HTMLElement).dataset.md === md.mode);
+    });
+
+    this.els['mdebug-split-headers'].classList.toggle('visible', md.mode === 'split');
+    this.els['mdebug-legend-bar'].classList.toggle('visible', mdActive);
+    if (mdActive) {
+      const tintTag = md.tintMode === 'chromatic' ? ' · chroma' : '';
+      this.els['mdebug-meta-left'].textContent = `${md.fps} fps · ${md.exposureSec.toFixed(1)}s exposure${tintTag}`;
+      const flagSuffix = md.activeFlags.length > 0 ? ` (${md.activeFlags[0]})` : '';
+      this.els['mdebug-rev-label'].textContent = `Repeated reversals: ${md.activeReversalCount}${flagSuffix}`;
+      this.els['mdebug-rev-label'].classList.toggle('alert', md.activeReversalCount > 0);
+      const mins = Math.floor(md.simTimeSec / 60);
+      const secs = md.simTimeSec % 60;
+      this.els['mdebug-meta-time'].textContent = `${mins}:${secs.toFixed(2).padStart(5, '0')}`;
     }
   }
 }
