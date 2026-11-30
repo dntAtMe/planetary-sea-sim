@@ -5,6 +5,7 @@ import { MoistureSample, PlanetaryMoistureField } from './moistureField';
 import { ConvectiveCellSystem, ConvectiveEnvSample } from './convectiveCells';
 import { SphericalSwellGrid, SwellGridSample } from './swellGrid';
 import { LightningEngine } from './lightningEngine';
+import { SeaLevelEngine, SeaLevelSample } from './seaLevelEngine';
 import { AtmosphereEngine } from './atmosphereEngine';
 import { WindEngine } from './windEngine';
 import { OceanWaveEngine } from './oceanWaveEngine';
@@ -57,6 +58,7 @@ export class SeaSimulation {
   public readonly wind: WindEngine;
   public readonly swellGrid: SphericalSwellGrid;
   public readonly lightning: LightningEngine;
+  public readonly seaLevel: SeaLevelEngine;
   public readonly ocean: OceanWaveEngine;
   public readonly buoy: BuoyPhysics;
   public readonly testHull: TestHullPhysics;
@@ -103,6 +105,7 @@ export class SeaSimulation {
     this.wind = new WindEngine(this.geography, this.pressure, this.temperature);
     this.swellGrid = new SphericalSwellGrid(this.geography, this.wind, 0);
     this.lightning = new LightningEngine();
+    this.seaLevel = new SeaLevelEngine();
     this.ocean = new OceanWaveEngine(this.geography, this.wind, this.swellGrid);
     this.buoy = new BuoyPhysics(this.geography, this.ocean, this.wind);
     this.testHull = new TestHullPhysics(this.geography, this.ocean, this.wind);
@@ -185,6 +188,7 @@ export class SeaSimulation {
       this.config.cloudCover,
       this.config.dayOfYear
     );
+    this.ocean.seaLevelM = this.sampleSeaLevelAtDir(this.focusDir).seaLevelM;
     this.ocean.snapToState(this.focusDir, this.config.windSpeedKnots, this.config.windFromDeg);
 
     const frame = getTangentFrame(this.focusDir);
@@ -299,6 +303,7 @@ export class SeaSimulation {
       this.config.cloudCover,
       this.config.dayOfYear
     );
+    this.ocean.seaLevelM = this.sampleSeaLevelAtDir(this.focusDir).seaLevelM;
   }
 
   public setTimeHours(timeHours: number): void {
@@ -431,6 +436,7 @@ export class SeaSimulation {
       this.config.haze
     );
 
+    this.ocean.seaLevelM = this.sampleSeaLevelAtDir(this.focusDir).seaLevelM;
     if (scale <= 0) {
       // Keep focus tracking synced if user flies around a paused snapshot
       this.ocean.step(0, this.focusDir, this.simTimeSec, this.config.waveScale, 0);
@@ -554,6 +560,13 @@ export class SeaSimulation {
 
   public sampleMoistureAtDir(dir: Vec3): MoistureSample {
     return this.moisture.sampleAtDir(dir);
+  }
+
+  public sampleSeaLevelAtDir(dir: Vec3): SeaLevelSample {
+    const geo = this.geography.sampleDir(dir);
+    const wx = this.sampleLocalWeatherAtDir(dir);
+    const coastN = geo.coastSdf > -220 && geo.coastSdf < 60 ? this.geography.sampleCoastNormalLocal(dir) : undefined;
+    return this.seaLevel.sampleAtDir(dir, this.atmosphere.state, wx, geo, coastN);
   }
 
   public getFocusLatLon(): LatLon {

@@ -101,6 +101,7 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
   uniform float uCamAltitude;
   uniform float uTime;
   uniform float uSignificantHs;
+  uniform float uSeaLevelM;
   uniform float uFocusWindMs;
   uniform vec3 uWindDir3D;
 
@@ -110,9 +111,11 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
   varying float vJacobian;
   varying float vWaveHeight;
   varying float vDepth;
+  varying float vRawElev;
   varying float vCoastSdf;
   varying float vImpulseFoam;
   varying float vPlungeBreaker;
+  varying float vSwashCrest;
   varying float vViewDepth;
 
   vec2 dirToEquirectUV(vec3 u) {
@@ -127,11 +130,13 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
 
     vec2 uv = dirToEquirectUV(u);
     vec4 geo = texture2D(uGeoTex, uv);
-    float depth = max(0.0, -geo.r);
+    float rawElev = geo.r;
+    float depth = max(0.0, -rawElev + uSeaLevelM);
     vDepth = depth;
+    vRawElev = rawElev;
     vCoastSdf = geo.g;
 
-    vec3 baseWorld = u * PLANET_R;
+    vec3 baseWorld = u * (PLANET_R + uSeaLevelM);
     float distToCam = length(baseWorld - cameraPosition);
 
     float angFromFocus = acos(clamp(dot(u, uFocusDir), -1.0, 1.0));
@@ -142,7 +147,7 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
       regionalScale = mix(1.0, ratio, smoothstep(0.05, 0.24, angFromFocus));
     }
 
-    float shoreDamp = smoothstep(0.3, 18.0, depth) * regionalScale;
+    float shoreDamp = smoothstep(0.05, 8.5, depth) * regionalScale;
     float altFade = 1.0 - smoothstep(220.0, 950.0, uCamAltitude);
     float distFade = 1.0 - smoothstep(420.0, 1850.0, distToCam);
     float waveAtten = shoreDamp * altFade * distFade;
@@ -219,19 +224,24 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
         slope += tVec * trochoidSlope;
         compression += comp;
       }
+    }
 
-      if (refractBlend > 0.02 && geo.g < 0.0 && geo.g > -120.0 && length(nShore) > 0.5) {
-        float surfZone = smoothstep(-120.0, -22.0, geo.g) * smoothstep(0.4, 4.5, depth) * altFade * distFade;
-        float surfAmp = clamp(uSignificantHs * 0.24, 0.08, 0.95) * surfZone;
-        float kSurf = 0.26;
-        float omegaSurf = sqrt(9.81 * kSurf * tanh(kSurf * max(depth, 1.2)));
-        float surfPhase = kSurf * (-geo.g) + omegaSurf * uTime;
-        float sS = sin(surfPhase);
-        float cS = cos(surfPhase);
-        dispH += surfAmp * cS;
-        slope -= nShore * (kSurf * surfAmp * sS);
-        compression += kSurf * surfAmp * 0.55 * cS;
-      }
+    // Shoaling Surf Bore & Rhythmic Beach Swash Run-Up (pushes water smoothly up the sloping beach face!)
+    float swashCrest = 0.0;
+    if (refractBlend > 0.02 && geo.g > -125.0 && geo.g < 28.0 && length(nShore) > 0.5 && altFade * distFade > 0.01) {
+      float surfZone = smoothstep(-125.0, -14.0, geo.g) * (1.0 - smoothstep(10.0, 28.0, geo.g)) * altFade * distFade;
+      float surfAmp = clamp(0.14 + uSignificantHs * 0.28, 0.14, 1.15) * surfZone;
+      float kSurf = 0.22;
+      float omegaSurf = sqrt(9.81 * kSurf * tanh(kSurf * max(depth, 0.85)));
+      float surfPhase = kSurf * (-geo.g) + omegaSurf * uTime;
+      float swashEnv = 0.72 + 0.28 * sin(uTime * 0.31 + u.x * 18.0 + u.z * 18.0);
+      float sS = sin(surfPhase);
+      float cS = cos(surfPhase);
+      float boreH = (cS + 0.28 * cos(2.0 * surfPhase - 0.5)) * 0.85;
+      dispH += surfAmp * boreH * swashEnv;
+      slope -= nShore * (kSurf * surfAmp * sS * swashEnv);
+      compression += kSurf * surfAmp * 0.62 * cS * swashEnv;
+      swashCrest = clamp((boreH * 0.55 + 0.45) * surfZone * swashEnv, 0.0, 1.0);
     }
 
     // McCowan H/d > 0.78 Breaking Shore Plungers (curling plunging lip toward the beach!)
@@ -277,13 +287,14 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
       }
     }
 
-    vec3 worldPos = u * (PLANET_R + dispH) + dispT;
+    vec3 worldPos = u * (PLANET_R + uSeaLevelM + dispH) + dispT;
     vWorldPos = worldPos;
     vWorldNormal = normalize(u + slope);
     vJacobian = clamp(1.0 - compression, 0.08, 2.0);
     vWaveHeight = dispH;
     vImpulseFoam = clamp(impulseFoam, 0.0, 1.0);
     vPlungeBreaker = plungeBreaker;
+    vSwashCrest = swashCrest;
 
     vec4 viewPos = viewMatrix * vec4(worldPos, 1.0);
     vViewDepth = -viewPos.z;
@@ -303,9 +314,11 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
   varying float vJacobian;
   varying float vWaveHeight;
   varying float vDepth;
+  varying float vRawElev;
   varying float vCoastSdf;
   varying float vImpulseFoam;
   varying float vPlungeBreaker;
+  varying float vSwashCrest;
   varying float vViewDepth;
 
   uniform sampler2D uNormalMap;     // 256px periodic 96-mode spectral wave normal + height map
@@ -334,6 +347,8 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
   uniform vec3 uMoonDir;
   uniform float uMoonPhase;
   uniform float uTime;
+  uniform float uSignificantHs;
+  uniform float uSeaLevelM;
   uniform float uFocusWindMs;
   uniform vec3 uWindDir3D;
   uniform float uCloudSpin;
@@ -430,7 +445,8 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
   }
 
   void main() {
-    if (vCoastSdf > 6.0 && vDepth < 0.05) {
+    // Allow High Tide, Storm Surge & rhythmic beach swash to flood smoothly onto low coastal terrain!
+    if (vRawElev > uSeaLevelM + 2.6 + uSignificantHs * 0.55) {
       discard;
     }
 
@@ -545,9 +561,8 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
 
     vec3 ambientSky = mix(vec3(0.024, 0.040, 0.072), localZenith * 0.56 + localHorizon * 0.44, daylight) + moonCol * 0.20;
 
-    float zonalRate = mix(-0.32, 1.05, smoothstep(0.14, 0.56, abs(U.y)));
-    float cs = cos(-uCloudSpin * zonalRate);
-    float sn = sin(-uCloudSpin * zonalRate);
+    float cs = cos(-uCloudSpin);
+    float sn = sin(-uCloudSpin);
     vec3 rotU = vec3(U.x * cs - U.z * sn, U.y, U.x * sn + U.z * cs);
     float clNoise = noise3(rotU * 11.5) * 0.65 + noise3(rotU * 22.0) * 0.35;
     float clThr = mix(0.68, 0.14, localCloudCov);
@@ -572,31 +587,42 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     float NdotL = max(dot(N, uSunDir), 0.0);
     vec3 bodyLit = waterBody * troughAO * (ambientSky * 0.92 + sunCol * (0.10 + 0.20 * NdotL) * cloudShadow + moonCol * 0.24);
 
-    // Shallow-Water Seabed Refraction & Animated Sunlight Caustics (< 13m)!
-    if (depthM < 13.5 && orbitBlend < 0.65) {
+    // Shallow-Water Seabed Refraction, Animated Caustics & Exact Hardware-Depth Shore/Seawall Contact!
+    float contactWaterThick = 99.0;
+    vec3 contactBedCol = bodyLit;
+    float hasContactSample = 0.0;
+
+    if (orbitBlend < 0.65 && (depthM < 16.5 || dist < 280.0)) {
       vec2 screenUV = gl_FragCoord.xy / max(uResolution, vec2(1.0));
       float rawBedZ = texture2D(uSeabedDepthTex, screenUV).r;
       if (rawBedZ < 0.9999) {
         float bedLinZ = linearizeSeabedDepth(screenUV, rawBedZ);
         float waterThickness = max(0.0, bedLinZ - vViewDepth);
-        if (waterThickness > 0.02 && waterThickness < 18.0) {
+        if (waterThickness < 18.0) {
+          contactWaterThick = waterThickness;
+          hasContactSample = 1.0;
+
           // Perturb screen UV by surface wave slope for crisp Snell seabed refraction!
-          float shallowFade = 1.0 - smoothstep(2.0, 13.0, waterThickness);
-          vec2 refractShift = clamp(combinedSlope * 0.024 * shallowFade, vec2(-0.032), vec2(0.032));
+          float shallowFade = 1.0 - smoothstep(1.8, 13.5, waterThickness);
+          vec2 refractShift = clamp(combinedSlope * 0.024 * shallowFade * smoothstep(0.05, 0.65, waterThickness), vec2(-0.032), vec2(0.032));
           vec2 refUV = clamp(screenUV + refractShift, vec2(0.002), vec2(0.998));
           // Safety check: only use refracted UV if that pixel is also underwater behind the wave!
           float refBedZ = linearizeSeabedDepth(refUV, texture2D(uSeabedDepthTex, refUV).r);
           vec2 safeUV = (refBedZ > vViewDepth + 0.02) ? refUV : screenUV;
-          float safeThick = max(0.05, (refBedZ > vViewDepth + 0.02 ? refBedZ : bedLinZ) - vViewDepth);
+          float safeThick = max(0.01, (refBedZ > vViewDepth + 0.02 ? refBedZ : bedLinZ) - vViewDepth);
 
           vec3 bedCol = texture2D(uSeabedColorTex, safeUV).rgb;
+          contactBedCol = bedCol;
+
           // Project animated sunlight caustics onto the shallow sandy/rocky seabed!
-          float caust = sampleCaustics(seaCoord + combinedSlope * 2.5, uTime) * smoothstep(-0.02, 0.30, sunElev) * cloudShadow * shallowFade;
+          float caust = sampleCaustics(seaCoord + combinedSlope * 2.5, uTime)
+                      * smoothstep(-0.02, 0.30, sunElev) * cloudShadow * shallowFade
+                      * smoothstep(0.04, 0.45, safeThick);
           bedCol += sunCol * caust * vec3(0.45, 0.62, 0.58) * 0.68;
 
           // Physical Beer-Lambert RGB underwater light absorption
           vec3 waterTrans = exp(-safeThick * vec3(0.38, 0.14, 0.11));
-          bodyLit = mix(bodyLit, bedCol * waterTrans + bodyLit * (vec3(1.0) - waterTrans), (1.0 - orbitBlend) * 0.88);
+          bodyLit = mix(bodyLit, bedCol * waterTrans + bodyLit * (vec3(1.0) - waterTrans), (1.0 - orbitBlend) * 0.92);
         }
       }
     }
@@ -682,11 +708,25 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
       float streakCluster = smoothstep(0.38, 0.80, waveGroupMask * 0.65 + gustPatch * 0.55);
       float streakMask = smoothstep(0.64, 0.91, streakCell * 0.78 + foamLace * 0.32) * streakCluster * langmuirEnable * 0.36;
 
-      // Refracted shoreline surf + TRUE H/d > 0.78 Plunging Breaker Curling Foam Lip!
-      float shoreZone = (1.0 - smoothstep(0.2, 11.0, depthM)) * smoothstep(-45.0, 2.0, vCoastSdf);
-      float surfPulse = 0.5 + 0.5 * sin((-vCoastSdf) * 0.26 + uTime * 1.7 + fCoarse.r * 2.5);
-      float shoreFoam = shoreZone * (0.40 + 0.60 * surfPulse * surfPulse) * smoothstep(0.16, 0.58, foamBody + 0.26);
+      // Refracted shoreline surf + TRUE H/d > 0.78 Plunging Breaker + Pixel-Exact Seawall/Beach Contact Foam!
+      float shoreZone = (1.0 - smoothstep(0.0, 12.0, depthM)) * smoothstep(-55.0, 6.0, vCoastSdf);
+      float surfPulse = 0.5 + 0.5 * sin((-vCoastSdf) * 0.24 + uTime * 1.65 + fCoarse.r * 2.5);
+      float shoreFoam = shoreZone * (0.36 + 0.64 * max(surfPulse * surfPulse, vSwashCrest)) * smoothstep(0.14, 0.54, foamBody + 0.28);
       float plungeLipFoam = vPlungeBreaker * smoothstep(0.12, 0.62, foamBody * 0.65 + foamBubbles * 0.55 + 0.28);
+
+      // Hardware-depth Contact Splash & Lacy Swash Meniscus right where water meets beaches, cliffs & 3D piers/seawalls!
+      float contactFoam = 0.0;
+      if (hasContactSample > 0.5 && contactWaterThick < 2.2) {
+        float waveLap = 0.5 + 0.5 * sin(uTime * 2.1 + seaCoord.x * 0.35 + seaCoord.y * 0.28 + fCoarse.r * 4.2);
+        float lapReach = 0.55 + clamp(uSignificantHs * 0.38, 0.0, 0.95) + waveLap * 0.28;
+        // Frothy leading meniscus right along the 0..0.32m edge
+        float edgeLip = (1.0 - smoothstep(0.02, 0.36, contactWaterThick)) * (0.58 + 0.42 * foamBubbles);
+        // Broader lacy wash apron extending 0.3..1.6m off beaches & seawalls
+        float washApron = (1.0 - smoothstep(0.10, lapReach, contactWaterThick))
+                        * smoothstep(0.18, 0.64, foamLace * 0.65 + foamBody * 0.45 + waveLap * 0.24)
+                        * (0.55 + 0.45 * max(vSwashCrest, waveLap));
+        contactFoam = clamp(max(edgeLip * 0.92, washApron * 0.85), 0.0, 0.96);
+      }
 
       float splashFoam = vImpulseFoam * smoothstep(0.14, 0.56, foamLace * 0.65 + foamBubbles * 0.55) * 0.95;
 
@@ -709,7 +749,7 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
 
       float combinedFoam = max(
         max(max(whitecap, streakMask), max(persistentFresh, persistentLingering)),
-        max(max(shoreFoam, plungeLipFoam), max(splashFoam, max(boatWake, buoyFoam)))
+        max(max(max(shoreFoam, contactFoam), plungeLipFoam), max(splashFoam, max(boatWake, buoyFoam)))
       );
       float totalFoam = clamp(combinedFoam * (1.0 - orbitBlend), 0.0, 0.96);
       totalFoam *= 1.0 - smoothstep(260.0, 1300.0, dist) * 0.62;
@@ -718,11 +758,19 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
       // Lingering underwater bubble-carpet foam has a cool turquoise-white tint; fresh breaking crests are bright white!
       vec3 freshFoamTint = vec3(0.90, 0.94, 0.97);
       vec3 bubbleFoamTint = vec3(0.66, 0.84, 0.88);
-      float isFresh = clamp(max(whitecap, max(persistentFresh, plungeLipFoam)) / max(combinedFoam, 0.01), 0.0, 1.0);
+      float isFresh = clamp(max(max(whitecap, contactFoam), max(persistentFresh, plungeLipFoam)) / max(combinedFoam, 0.01), 0.0, 1.0);
       vec3 foamAlbedo = mix(bubbleFoamTint, freshFoamTint, isFresh);
 
       vec3 foamCol = foamAlbedo * (ambientSky * 0.95 + sunCol * (0.44 * foamSun * cloudShadow) + moonCol * 0.45 + vec3(0.06));
       color = mix(color, foamCol, totalFoam);
+
+      // Soft millimeter shoreline feathering: eliminates razor-sharp Z-buffer clipping where water meets sand/rock/piers!
+      if (hasContactSample > 0.5 && contactWaterThick < 0.28) {
+        float softEdge = smoothstep(0.0, 0.26, contactWaterThick);
+        // Keep the lacy foam lip visible right up to ~3cm thickness, then feather smoothly into the wet surface behind
+        float finalMix = clamp(max(softEdge, contactFoam * smoothstep(0.0, 0.08, contactWaterThick) * 0.85), 0.0, 1.0);
+        color = mix(contactBedCol, color, finalMix);
+      }
     }
 
     gl_FragColor = vec4(color, 1.0);
@@ -777,6 +825,7 @@ export function createOceanSystem(geoTexture: THREE.DataTexture, _sim: SeaSimula
       uFoamOff: { value: new THREE.Vector2(0, 0) },
       uCamAltitude: { value: 30.0 },
       uSignificantHs: { value: 1.4 },
+      uSeaLevelM: { value: 0.0 },
       uSunDir: { value: new THREE.Vector3(0.5, 0.4, 0.7) },
       uMoonDir: { value: new THREE.Vector3(-0.5, 0.3, -0.7) },
       uMoonPhase: { value: 0.8 },
@@ -911,6 +960,7 @@ export function createOceanSystem(geoTexture: THREE.DataTexture, _sim: SeaSimula
 
       u.uCamAltitude.value = alt;
       u.uSignificantHs.value = simInst.getSeaSummary().significantWaveHeightM;
+      u.uSeaLevelM.value = simInst.ocean.seaLevelM;
       u.uSunDir.value.set(atmo.sunDir.x, atmo.sunDir.y, atmo.sunDir.z);
       u.uMoonDir.value.set(atmo.moonDir.x, atmo.moonDir.y, atmo.moonDir.z);
       u.uMoonPhase.value = atmo.moonPhase;

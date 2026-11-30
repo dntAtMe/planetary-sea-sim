@@ -661,16 +661,15 @@ export class SceneManager {
       thunderCues
     );
 
-    // Pass 1A: Render terrain + shallow sandy/rocky seabed into seabedTarget for true underwater refraction & caustics!
+    // Pass 1A: Render terrain, shallow seabed AND 3D coastal landmarks/seawalls/piers into seabedTarget
+    // so oceanShader gets millimeter-accurate water thickness for refraction, caustics & zero-clip contact foam!
     if (camAlt < 650) {
       this.ocean.mesh.visible = false;
       this.overlays.group.visible = false;
-      this.landmarks.group.visible = false;
       this.renderer.setRenderTarget(this.seabedTarget);
       this.renderer.render(this.scene, this.camera);
       this.ocean.mesh.visible = true;
       this.overlays.group.visible = true;
-      this.landmarks.group.visible = true;
     }
 
     this.ocean.update(

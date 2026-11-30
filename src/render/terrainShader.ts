@@ -81,6 +81,9 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
   uniform float uMoonPhase;
   uniform float uCloudSpin;
   uniform float uTime;
+  uniform float uSeaLevelM;
+  uniform float uHighWaterMarkM;
+  uniform float uSignificantHs;
 
   float hash31(vec3 p) {
     p = fract(p * vec3(443.897, 441.423, 437.195));
@@ -158,7 +161,22 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     float slope = 1.0 - clamp(dot(vNormal, U), 0.0, 1.0);
     landAlbedo = mix(landAlbedo, mix(vec3(0.52, 0.49, 0.44), graniteRock, northRock), smoothstep(0.10, 0.30, slope) * 0.75);
 
-    vec3 albedo = mix(seabedCol, landAlbedo, smoothstep(-0.6, 0.4, vElevation));
+    vec3 albedo = mix(seabedCol, landAlbedo, smoothstep(uSeaLevelM - 0.65, uSeaLevelM + 0.45, vElevation));
+
+    // Dynamic Shoreline Wet-Sand, Intertidal Darkening & Swash Sheen!
+    // Responds live to Astronomical Tides, Storm Surge (uSeaLevelM) & Wave Swash Reach (uSignificantHs)
+    float heightAboveWater = vElevation - uSeaLevelM;
+    float wetReach = max(0.55 + uSignificantHs * 0.58, (uHighWaterMarkM - uSeaLevelM) + 0.35);
+    float scallopN = noise3(U * 380.0);
+    float swashPulse = sin(uTime * 1.15 + noise3(U * 140.0) * 6.283);
+    float wetTop = wetReach + (scallopN - 0.5) * 0.42 + swashPulse * 0.14;
+    float wetMask = (1.0 - smoothstep(-0.20, wetTop, heightAboveWater)) * (1.0 - polarSnow) * closeDetailW;
+    // Active glossy swash sheen right above the current waterline (0..0.9m) where waves just receded!
+    float swashSheen = smoothstep(-0.25, 0.05, heightAboveWater)
+                     * (1.0 - smoothstep(0.15, wetTop * 0.85, heightAboveWater))
+                     * (1.0 - polarSnow) * closeDetailW;
+    // Wet sand & coastal rock darken ~44% and deepen saturation when saturated with seawater
+    albedo = mix(albedo, albedo * vec3(0.52, 0.55, 0.58), wetMask * 0.86);
 
     // Per-pixel localized weather front lighting & cloud shadows
     vec4 wx = texture2D(uWeatherTex, vGeoUV);
@@ -175,9 +193,8 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     vec3 moonCol = vec3(0.30, 0.42, 0.66) * moonVis;
     vec3 amb = mix(vec3(0.03, 0.045, 0.08), mix(vec3(0.26, 0.36, 0.48), vec3(0.18, 0.21, 0.25), localCloudCov * 0.65), daylight);
 
-    float zonalRate = mix(-0.32, 1.05, smoothstep(0.14, 0.56, abs(U.y)));
-    float cs = cos(-uCloudSpin * zonalRate);
-    float sn = sin(-uCloudSpin * zonalRate);
+    float cs = cos(-uCloudSpin);
+    float sn = sin(-uCloudSpin);
     vec3 rotU = vec3(U.x * cs - U.z * sn, U.y, U.x * sn + U.z * cs);
     float clN = noise3(rotU * 11.5) * 0.65 + noise3(rotU * 22.0) * 0.35;
     float clThr = mix(0.68, 0.14, localCloudCov);
@@ -189,6 +206,21 @@ const TERRAIN_FRAGMENT_SHADER = /* glsl */ `
     float NdotM = max(dot(N, uMoonDir), 0.0);
 
     vec3 lit = albedo * (amb * 0.85 + sunCol * NdotL * 0.66 * cloudShadow + moonCol * NdotM * 0.38);
+
+    // Glossy wet-sand Fresnel sky reflection + sunlit wet specular glint + subtle receding swash foam lace!
+    if (swashSheen > 0.01) {
+      vec3 V = normalize(cameraPosition - vWorldPos);
+      float wetFres = 0.04 + 0.72 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 4.0);
+      vec3 H = normalize(V + uSunDir);
+      float wetSpec = pow(max(dot(N, H), 0.0), 64.0) * 0.65;
+      lit = mix(lit, amb * 1.15 + sunCol * 0.16 * cloudShadow, wetFres * swashSheen * 0.58);
+      lit += sunCol * wetSpec * swashSheen * cloudShadow * 0.55;
+
+      // Subtle receding white foam lace right along the active swash wash line
+      float laceBand = exp(-pow((heightAboveWater - (0.18 + 0.16 * swashPulse)) / 0.14, 2.0));
+      float laceNoise = smoothstep(0.42, 0.78, noise3(U * 620.0));
+      lit = mix(lit, vec3(0.86, 0.91, 0.95) * (amb * 0.9 + sunCol * 0.38 * cloudShadow + vec3(0.05)), laceBand * laceNoise * swashSheen * 0.52);
+    }
 
     // 3. REAL NASA Black Marble Earth City Lights + Close-Up Harbor Pinpoint Sparkle on Night Hemisphere!
     float nightMask = 1.0 - smoothstep(-0.14, 0.06, sunElev);
@@ -245,6 +277,9 @@ export function createTerrainSystem(geoTexture: THREE.DataTexture, _sim: SeaSimu
       uMoonPhase: { value: 0.8 },
       uCloudSpin: { value: 0.0 },
       uTime: { value: 0.0 },
+      uSeaLevelM: { value: 0.0 },
+      uHighWaterMarkM: { value: 0.6 },
+      uSignificantHs: { value: 1.2 },
     },
   });
 
@@ -281,12 +316,16 @@ export function createTerrainSystem(geoTexture: THREE.DataTexture, _sim: SeaSimu
     update(simInst, weatherTex, cloudSpinRad) {
       const u = material.uniforms;
       const atmo = simInst.getAtmosphere();
+      const sl = simInst.sampleSeaLevelAtDir(simInst.focusDir);
       u.uWeatherTex.value = weatherTex;
       u.uSunDir.value.set(atmo.sunDir.x, atmo.sunDir.y, atmo.sunDir.z);
       u.uMoonDir.value.set(atmo.moonDir.x, atmo.moonDir.y, atmo.moonDir.z);
       u.uMoonPhase.value = atmo.moonPhase;
       u.uCloudSpin.value = cloudSpinRad;
       u.uTime.value = simInst.simTimeSec;
+      u.uSeaLevelM.value = sl.seaLevelM;
+      u.uHighWaterMarkM.value = sl.highWaterMarkM;
+      u.uSignificantHs.value = simInst.getSeaSummary().significantWaveHeightM;
     },
   };
 }

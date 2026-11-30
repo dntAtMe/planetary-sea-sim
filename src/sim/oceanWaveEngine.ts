@@ -72,6 +72,9 @@ export class OceanWaveEngine {
   // Active focus point on the unit sphere (tracks camera/vessel smoothly)
   public focusDir: Vec3 = { x: 0, y: 0.45, z: 0.89 };
 
+  /** Dynamic local Mean Sea Level offset in meters (Astronomical Tide + Barometric Surge + Wind Set-Up) */
+  public seaLevelM = 0;
+
   // Smooth local sea-state tracking
   private effWindMs = 9.0;
   private effWindToRad = ((245 + 180) % 360) * DEG2RAD;
@@ -608,7 +611,9 @@ export class OceanWaveEngine {
   public sampleSurfaceAtDir(dir: Vec3, simTimeSec: number): SurfaceSample {
     const u = normalize3(dir);
     const geo = this.geography.sampleDir(u);
-    const depth = geo.depth;
+    const seaLevel = this.seaLevelM;
+    // Dynamic water column depth accounts for live Astronomical Tides + Storm Surge!
+    const depth = Math.max(0, -geo.elevation + seaLevel);
 
     const distFromFocus = Math.acos(clamp(dot3(u, this.focusDir), -1, 1));
     let regionalScale = 1.0;
@@ -618,7 +623,8 @@ export class OceanWaveEngine {
       const blend = smoothstep(0.04, 0.20, distFromFocus);
       regionalScale = 1.0 + (ratio - 1.0) * blend;
     }
-    const shoreDamp = smoothstep(0.3, 18.0, depth) * regionalScale;
+    // Keep energetic shoaling waves pushing closer to the beach instead of dying 18m offshore!
+    const shoreDamp = smoothstep(0.05, 8.5, depth) * regionalScale;
 
     const duX = u.x - this.focusDir.x;
     const duY = u.y - this.focusDir.y;
@@ -720,20 +726,24 @@ export class OceanWaveEngine {
       compression += k * qa * c;
     }
 
-    if (refractBlend > 0.02 && geo.coastSdf < 0 && geo.coastSdf > -120) {
-      const surfZone = smoothstep(-120, -22, geo.coastSdf) * smoothstep(0.4, 4.5, depth);
-      const surfAmp = clamp(this.summary.significantWaveHeightM * 0.24, 0.08, 0.95) * surfZone;
-      const kSurf = 0.26;
-      const omegaSurf = Math.sqrt(G * kSurf * Math.tanh(kSurf * Math.max(depth, 1.2)));
+    // Shoaling Surf Bore & Rhythmic Beach Swash Run-Up (reaches across the waterline up onto the beach face!)
+    if (refractBlend > 0.02 && geo.coastSdf > -125 && geo.coastSdf < 28) {
+      const surfZone = smoothstep(-125, -14, geo.coastSdf) * (1.0 - smoothstep(10, 28, geo.coastSdf));
+      const surfAmp = clamp(0.14 + this.summary.significantWaveHeightM * 0.28, 0.14, 1.15) * surfZone;
+      const kSurf = 0.22;
+      const omegaSurf = Math.sqrt(G * kSurf * Math.tanh(kSurf * Math.max(depth, 0.85)));
       const surfPhase = kSurf * (-geo.coastSdf) + omegaSurf * simTimeSec;
+      const swashEnv = 0.72 + 0.28 * Math.sin(simTimeSec * 0.31 + u.x * 18.0 + u.z * 18.0);
       const sS = Math.sin(surfPhase);
       const cS = Math.cos(surfPhase);
-      dispH += surfAmp * cS;
-      orbUp -= surfAmp * omegaSurf * sS;
-      slopeX -= shoreNX * kSurf * surfAmp * sS;
-      slopeY -= shoreNY * kSurf * surfAmp * sS;
-      slopeZ -= shoreNZ * kSurf * surfAmp * sS;
-      compression += kSurf * surfAmp * 0.55 * cS;
+      // Asymmetric sawtooth swash (sharp advancing bore crest, gentle receding backwash)
+      const boreH = (cS + 0.28 * Math.cos(2.0 * surfPhase - 0.5)) * 0.85;
+      dispH += surfAmp * boreH * swashEnv;
+      orbUp -= surfAmp * omegaSurf * sS * swashEnv;
+      slopeX -= shoreNX * kSurf * surfAmp * sS * swashEnv;
+      slopeY -= shoreNY * kSurf * surfAmp * sS * swashEnv;
+      slopeZ -= shoreNZ * kSurf * surfAmp * sS * swashEnv;
+      compression += kSurf * surfAmp * 0.62 * cS * swashEnv;
     }
 
     for (let i = 0; i < MAX_IMPULSES; i++) {
@@ -795,7 +805,8 @@ export class OceanWaveEngine {
       z: u.z + slopeZ,
     });
 
-    const R = PLANET_RADIUS + dispH;
+    const totalHeight = seaLevel + dispH;
+    const R = PLANET_RADIUS + totalHeight;
     const worldPos: Vec3 = {
       x: u.x * R + dispTX,
       y: u.y * R + dispTY,
@@ -812,7 +823,7 @@ export class OceanWaveEngine {
     const foam = clamp(Math.max(smoothstep(0.84, 0.34, jacobian), plungeFoam), 0, 1);
 
     return {
-      height: dispH,
+      height: totalHeight,
       worldPos,
       normal,
       orbitalVel,

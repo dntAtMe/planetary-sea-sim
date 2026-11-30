@@ -119,8 +119,8 @@ export class NauticalHud {
             <span class="tele-value" id="tele-waves">1.2m · 4.8s</span>
           </div>
           <div class="tele-item">
-            <span class="tele-label">Fetch / Depth</span>
-            <span class="tele-value" id="tele-fetch">24 nm · 28 m</span>
+            <span class="tele-label">Depth / Sea Level</span>
+            <span class="tele-value" id="tele-fetch">28m · +0.20m ↗</span>
           </div>
           <div class="tele-item">
             <span class="tele-label">Current / Barometer</span>
@@ -225,6 +225,10 @@ export class NauticalHud {
                   <div class="control-label-line">
                     <span>Moisture</span>
                     <span class="control-val" id="val-pwat">28mm · 0mm/24h</span>
+                  </div>
+                  <div class="control-label-line">
+                    <span>Sea Lvl</span>
+                    <span class="control-val" id="val-sealevel">+0.20m · Flood</span>
                   </div>
                 </div>
               </div>
@@ -357,7 +361,7 @@ export class NauticalHud {
 
     const ids = [
       'tele-coords', 'tele-alt', 'tele-time', 'tele-wind', 'tele-waves', 'tele-fetch', 'tele-current', 'tele-temp',
-      'val-time', 'val-wx-regime', 'val-wind-spd', 'val-beaufort', 'val-wind-dir', 'val-lee', 'val-thermal', 'val-pwat', 'val-clouds', 'val-haze',
+      'val-time', 'val-wx-regime', 'val-wind-spd', 'val-beaufort', 'val-wind-dir', 'val-lee', 'val-thermal', 'val-pwat', 'val-sealevel', 'val-clouds', 'val-haze',
       'chart-loc-label', 'chart-storm-counts', 'h-stw', 'h-sog', 'h-heel', 'h-pitch',
       'probe-card', 'probe-list', 'tool-hint',
       'controls-wrapper', 'controls-body', 'controls-collapse-label', 'chart-panel', 'buoy-card',
@@ -695,9 +699,14 @@ export class NauticalHud {
     const windComp = degToCompass(wind.fromDeg);
     this.els['tele-wind'].textContent = `${wind.speedKnots.toFixed(1)} kt · ${String(Math.round(wind.fromDeg)).padStart(3, '0')}° ${windComp}`;
     this.els['tele-waves'].textContent = `${sea.significantWaveHeightM.toFixed(2)}m · ${sea.peakPeriodS.toFixed(1)}s`;
+    const localSl = this.sim.sampleSeaLevelAtDir(this.sim.focusDir);
+    const slSign = localSl.seaLevelM >= 0 ? '+' : '';
+    const tideArrow =
+      localSl.tideTrend === 'Rising' ? '↗' : localSl.tideTrend === 'Falling' ? '↘' : localSl.tideTrend === 'High' ? '▲' : '▼';
+    const effDepthM = Math.max(0, geo.depth + localSl.seaLevelM);
     this.els['tele-fetch'].textContent = geo.isLand
-      ? `${sea.fetchNm.toFixed(0)} nm · LAND`
-      : `${sea.fetchNm.toFixed(0)} nm · ${geo.depth.toFixed(0)} m`;
+      ? `LAND · ${slSign}${localSl.seaLevelM.toFixed(2)}m ${tideArrow}`
+      : `${effDepthM.toFixed(0)}m · ${slSign}${localSl.seaLevelM.toFixed(2)}m ${tideArrow}`;
 
     const curKts = Math.hypot(cur.vx, cur.vz) * 1.943844;
     const localWx = this.sim.sampleLocalWeatherAtDir(this.sim.focusDir);
@@ -741,6 +750,17 @@ export class NauticalHud {
       .replace('Cold Upwelling', 'Upwelling');
     this.els['val-thermal'].textContent = `${shortThermal} (${dSign}${localTh.airSeaDeltaC.toFixed(1)}°)`;
     this.els['val-pwat'].textContent = `${Math.round(localMoist.pwatMm)}mm · ${localMoist.rainAccumMm.toFixed(0)}mm/24h`;
+    const surgeTotal = localSl.baroSurgeM + localSl.windSetupM;
+    const shortSlRegime = localSl.regimeLabel
+      .replace('Flood Tide', 'Flood')
+      .replace('Ebb Tide', 'Ebb')
+      .replace('High Tide', 'High')
+      .replace('Low Tide', 'Low');
+    const slDetail =
+      Math.abs(surgeTotal) >= 0.25
+        ? `S${surgeTotal >= 0 ? '+' : ''}${surgeTotal.toFixed(1)}m`
+        : shortSlRegime;
+    this.els['val-sealevel'].textContent = `${slSign}${localSl.seaLevelM.toFixed(2)}m · ${slDetail}`;
     this.els['chart-storm-counts'].textContent = `${counts.extratropical}L · ${counts.tropical}🌀 · ${counts.cells}⚡`;
     this.els['val-clouds'].textContent = `${Math.round(localWx.cloudCoverage * 100)}% local`;
     this.els['val-haze'].textContent = `${Math.round(this.sim.config.haze * 100)}%`;
