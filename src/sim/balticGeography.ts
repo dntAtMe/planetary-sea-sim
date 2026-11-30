@@ -315,13 +315,20 @@ export class BalticGeography {
         const kuroW = Math.exp(-Math.pow((latDeg - 34) / 10, 2) - Math.pow((lonDeg - 144) / 18, 2));
         // - Agulhas Current (SW jet past Cape Town!)
         const agulhasW = Math.exp(-Math.pow((latDeg + 35) / 8, 2) - Math.pow((lonDeg - 22) / 12, 2));
+        // - Baltic Sea Brackish Outflow Jet (flowing WNW out of southern Baltic -> Danish Straits -> Kattegat/Skagerrak)
+        const balticOutW = Math.exp(-Math.pow((latDeg - 56.2) / 2.2, 2) - Math.pow((lonDeg - 12.2) / 3.4, 2));
+        // - English Channel / Dover Strait residual NE current
+        const channelW = Math.exp(-Math.pow((latDeg - 50.3) / 1.8, 2) - Math.pow((lonDeg + 1.2) / 4.2, 2));
 
         const deepEnv = smoothstep(14, 90, offshore);
+        const straitEnv = smoothstep(2, 28, offshore);
         let curE = tE * 0.28 * coastEnv + (eqWest + accEast) * deepEnv;
         let curS = tS * 0.28 * coastEnv;
 
         curE += (gulfW * 0.82 + kuroW * 0.78 - agulhasW * 0.65) * deepEnv;
         curS += (-gulfW * 0.52 - kuroW * 0.45 + agulhasW * 0.48) * deepEnv;
+        curE += (-balticOutW * 0.44 + channelW * 0.52) * straitEnv;
+        curS += (-balticOutW * 0.36 - channelW * 0.22) * straitEnv;
 
         this.currentEGrid[idx] = clamp(curE, -1.35, 1.35);
         this.currentSGrid[idx] = clamp(curS, -1.35, 1.35);

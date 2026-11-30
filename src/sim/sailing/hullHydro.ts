@@ -186,9 +186,9 @@ export function computeHullHydrodynamics(input: HullHydroInput): HullHydroResult
 
     meanWaterH += surf.height * area;
     meanOrbUp += surf.orbitalUp * area;
-    curX += surf.current3D.x * area;
-    curY += surf.current3D.y * area;
-    curZ += surf.current3D.z * area;
+    curX += (surf.current3D.x + surf.stokesDrift3D.x) * area;
+    curY += (surf.current3D.y + surf.stokesDrift3D.y) * area;
+    curZ += (surf.current3D.z + surf.stokesDrift3D.z) * area;
     orbX += surf.orbitalVel.x * area;
     orbY += surf.orbitalVel.y * area;
     orbZ += surf.orbitalVel.z * area;

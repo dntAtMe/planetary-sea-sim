@@ -187,6 +187,10 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
     vec3 slope = vec3(0.0);
     float compression = 0.0;
 
+    float hsRef = max(0.12, uSignificantHs);
+    float dSafe = max(0.35, depth);
+    float breakerCap = depth < hsRef * 1.6 ? clamp((0.78 * dSafe) / max(hsRef * 0.85, 0.25), 0.12, 1.0) : 1.0;
+
     if (waveAtten > 0.002) {
       for (int i = 0; i < WAVE_COUNT; i++) {
         vec4 wa = uWaveA[i];
@@ -195,18 +199,33 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
         if (amp < 0.0001) continue;
 
         vec3 d = wa.xyz;
-        float k = wa.w;
+        float kBase = wa.w;
         float Q = wb.y;
         float phase = wb.z;
+        float omega = wb.w;
+
+        // Green's Law Shoaling amplification Ks = sqrt(cg0/cg) before breaking + Miche/McCowan dissipation
+        float kd = kBase * dSafe;
+        float ks = 1.0;
+        if (kd < 2.8) {
+          float kde = max(0.18, kd);
+          float th = tanh(kde);
+          float sh2 = sinh(min(10.0, 2.0 * kde));
+          float nFac = 0.5 * (1.0 + (2.0 * kde) / max(0.36, sh2));
+          ks = clamp(inversesqrt(max(0.45, 2.0 * nFac * th)), 0.92, 1.34);
+        }
+        amp *= ks * breakerCap;
 
         vec3 tVec = d - dot(d, u) * u;
         float tLen = length(tVec);
         if (tLen < 0.08) continue;
         tVec /= tLen;
 
-        // Wave-Current Opposing Steepening ("Wind Against Tide"):
-        // Positive oppCurrent = wave travels AGAINST the current -> steeper, taller standing chop!
+        // Doppler Wave-Current Interaction ("Wind Against Tide"):
+        // Opposing current contracts wavelength (k > kBase) and steepens wave!
         float oppCurrent = -dot(tVec, cur3D);
+        float cgEst = max(1.8, (0.5 * omega) / max(0.01, kBase));
+        float k = kBase * clamp(1.0 + oppCurrent / cgEst, 0.78, 1.42);
         amp *= clamp(1.0 + oppCurrent * 0.42, 0.78, 1.48);
         Q *= clamp(1.0 + oppCurrent * 0.65, 0.72, 1.52);
 
@@ -267,18 +286,20 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
       swashCrest = clamp((boreH * 0.55 + 0.45) * surfZone * swashEnv, 0.0, 1.0);
     }
 
-    // Smooth McCowan H/d > 0.78 Breaking Shore Plungers (feathered depth envelope -> zero triangle folding!)
+    // Iribarren Surf-Similarity + Smooth McCowan H/d > 0.78 Breaking Shore Plungers (1:1 matched to CPU!)
     float plungeBreaker = 0.0;
     if (depth > 0.55 && depth < 15.0 && dispH > 0.10 && length(nShore) > 0.5) {
+      float beachSlope = geo.g < 0.0 ? clamp(depth / max(8.0, -geo.g), 0.015, 0.35) : 0.04;
+      float iribarren = beachSlope / sqrt(clamp(hsRef / 38.0, 0.006, 0.12));
+      float plungeFac = smoothstep(0.28, 0.85, iribarren) * (1.0 - 0.55 * smoothstep(2.8, 4.2, iribarren));
       float depthEnv = smoothstep(0.55, 2.5, depth) * (1.0 - smoothstep(8.5, 14.5, depth));
       float crestEnv = smoothstep(0.10, 0.38, dispH);
       float hOverD = (2.0 * dispH) / max(depth, 0.85);
       plungeBreaker = smoothstep(0.68, 1.05, hOverD) * depthEnv * crestEnv * altFade * distFade;
       if (plungeBreaker > 0.01) {
-        // Gentle non-folding forward crest lean + breaker foam/SSS signal
-        float curlPush = plungeBreaker * min(dispH * 0.26, 0.38);
+        float curlPush = plungeBreaker * (0.45 + 0.75 * plungeFac) * min(dispH * 0.26, 0.38);
         dispT += nShore * curlPush;
-        slope += nShore * (plungeBreaker * 0.34);
+        slope += nShore * (plungeBreaker * (0.24 + 0.18 * plungeFac));
         compression += plungeBreaker * 0.42;
       }
     }
@@ -781,12 +802,17 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
       float lacySkirt = smoothstep(0.46, 0.80, breakSignal * 0.74 + foamLace * 0.50) * foamLace * windFoamEnable * 0.62;
       float whitecap = max(denseCore, lacySkirt);
 
-      // Organic Langmuir windrows
-      float langmuirEnable = smoothstep(9.5, 21.5, localWindMs);
-      vec2 streakUV = warpedSeaCoord * (1.0 / 48.0) - uFoamOff * 0.35;
+      // Wind-Aligned Anisotropic Langmuir Circulation Windrows (convergent foam streaks parallel to wDir!)
+      float langmuirEnable = smoothstep(8.5, 20.5, localWindMs);
+      vec2 w2D = normalize(vec2(dot(wDir, uFocusEast), dot(wDir, uFocusNorth)) + vec2(0.0001, 0.0));
+      vec2 wCross = vec2(-w2D.y, w2D.x);
+      float alongW = dot(warpedSeaCoord, w2D);
+      float crossW = dot(warpedSeaCoord, wCross);
+      vec2 streakUV = vec2(alongW * (1.0 / 128.0) - uTime * 0.025, crossW * (1.0 / 26.0));
       float streakCell = texture2D(uFoamMap, streakUV).g;
-      float streakCluster = smoothstep(0.38, 0.80, waveGroupMask * 0.65 + gustPatch * 0.55);
-      float streakMask = smoothstep(0.64, 0.91, streakCell * 0.78 + foamLace * 0.32) * streakCluster * langmuirEnable * 0.36;
+      float streakWave = 0.5 + 0.5 * sin(crossW * 0.34 + noise3(vec3(alongW * 0.015, crossW * 0.05, uTime * 0.02)) * 3.8);
+      float streakCluster = smoothstep(0.34, 0.78, waveGroupMask * 0.55 + gustPatch * 0.45 + streakWave * 0.32);
+      float streakMask = smoothstep(0.60, 0.90, streakCell * 0.68 + foamLace * 0.36 + streakWave * 0.14) * streakCluster * langmuirEnable * 0.42;
 
       // Refracted shoreline surf + TRUE H/d > 0.78 Plunging Breaker + Pixel-Exact Seawall/Beach Contact Foam!
       float shoreZone = (1.0 - smoothstep(0.0, 12.0, depthM)) * smoothstep(-55.0, 6.0, vCoastSdf);

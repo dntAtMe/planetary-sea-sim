@@ -168,4 +168,72 @@ export class SeaLevelEngine {
       regimeLabel,
     };
   }
+
+  /**
+   * Computes horizontal astronomical flood/ebb tidal currents (m/s, local East & South)
+   * from the spatial/temporal gradient of the rotating lunar M2 + solar S2 equilibrium wave.
+   * Amplifies naturally on shallow continental shelves & straits (e.g. English Channel) while
+   * staying micro-tidal inside the semi-enclosed Baltic basin.
+   */
+  public computeTidalCurrentAtDir(
+    dir: Vec3,
+    atmo: AtmosphereState,
+    geo: GeographySample,
+    coastNormal?: { nE: number; nS: number }
+  ): { vx: number; vz: number } {
+    if (geo.isLand || geo.depth < 0.8) return { vx: 0, vz: 0 };
+    const u = normalize3(dir);
+    const ll = dirToLatLon(u);
+
+    const rotRad = (20.0 / 60.0) * (Math.PI / 12.0); // +20 min tidal phase derivative
+    const cr = Math.cos(rotRad);
+    const sr = Math.sin(rotRad);
+    const futureMoon: Vec3 = {
+      x: atmo.moonDir.x * cr - atmo.moonDir.z * sr,
+      y: atmo.moonDir.y,
+      z: atmo.moonDir.x * sr + atmo.moonDir.z * cr,
+    };
+    const futureSun: Vec3 = {
+      x: atmo.sunDir.x * cr - atmo.sunDir.z * sr,
+      y: atmo.sunDir.y,
+      z: atmo.sunDir.x * sr + atmo.sunDir.z * cr,
+    };
+
+    const curTide = this.computeAstronomicalTide(u, atmo.moonDir, atmo.sunDir, geo.depth, ll.lat, ll.lon);
+    const futTide = this.computeAstronomicalTide(u, futureMoon, futureSun, geo.depth, ll.lat, ll.lon);
+    const dTide = futTide.tideM - curTide.tideM; // >0 Flood (rising), <0 Ebb (falling)
+
+    // Shallow-water tidal stream speed scales with sqrt(g/d) and tidal range (peaks on shelves & channels)
+    const shelfStream = 0.08 + 0.92 * smoothstep(220.0, 14.0, geo.depth) * smoothstep(0.8, 5.5, geo.depth);
+    // English Channel & North Sea resonance boost (realistic 1.5–3 kt tidal streams!)
+    const inChannel =
+      Math.exp(-Math.pow((ll.lat - 50.4) / 2.6, 2) - Math.pow((ll.lon + 1.5) / 5.5, 2));
+    const streamAmp = (1.0 + 1.45 * inChannel) * shelfStream;
+
+    // Combine progressive wave velocity (proportional to eta, westward) and standing flood/ebb (proportional to dEta/dt)
+    const floodRate = clamp(dTide * 8.5, -1.2, 1.2);
+    const hemiSign = ll.lat >= 0 ? 1 : -1;
+
+    let vx = -curTide.tideM * 0.14 * streamAmp + floodRate * 0.34 * streamAmp;
+    let vz = floodRate * 0.14 * hemiSign * streamAmp;
+
+    // Near coastlines, deflect tidal stream cleanly alongshore (Kelvin wave / bathymetric steering)
+    if (coastNormal && geo.coastSdf > -180 && geo.coastSdf < 0) {
+      const coastW = smoothstep(-180, -22, geo.coastSdf);
+      const tE = coastNormal.nS * hemiSign;
+      const tS = -coastNormal.nE * hemiSign;
+      // Alongshore flood/ebb + gentle cross-shore fill
+      const alongSpd = floodRate * 0.44 * streamAmp;
+      const crossSpd = floodRate * 0.12 * streamAmp;
+      const cVx = tE * alongSpd + coastNormal.nE * crossSpd;
+      const cVz = tS * alongSpd + coastNormal.nS * crossSpd;
+      vx = vx * (1 - coastW * 0.72) + cVx * (coastW * 0.72);
+      vz = vz * (1 - coastW * 0.72) + cVz * (coastW * 0.72);
+    }
+
+    return {
+      vx: clamp(vx, -1.45, 1.45),
+      vz: clamp(vz, -1.45, 1.45),
+    };
+  }
 }

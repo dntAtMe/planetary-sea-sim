@@ -61,6 +61,10 @@ export class WindEngine {
   private synopticShiftDeg = 0;
   private synopticSpeedFactor = 1.0;
 
+  // Two-way wave-to-wind feedback (wave-age Charnock aerodynamic roughness z0 = alpha_C(cp/u*) * u*^2 / g)
+  private seaWaveAge = 0.95;
+  private seaSteepness = 0.03;
+
   constructor(
     geography: BalticGeography,
     pressure: PlanetaryPressureField,
@@ -73,6 +77,12 @@ export class WindEngine {
 
   public attachTemperatureField(temperature: PlanetaryTemperatureField): void {
     this.temperature = temperature;
+  }
+
+  /** Receives live peak wave age (c_p / U10) & steepness (Hs / Lp) from OceanWaveEngine for Charnock roughness */
+  public setSeaStateFeedback(waveAge: number, meanSteepness: number): void {
+    if (Number.isFinite(waveAge)) this.seaWaveAge = clamp(waveAge, 0.25, 3.5);
+    if (Number.isFinite(meanSteepness)) this.seaSteepness = clamp(meanSteepness, 0.0, 0.14);
   }
 
   public update(
@@ -273,7 +283,11 @@ export class WindEngine {
     const localFromRad = localToRad + Math.PI;
     const leeFactor = this.computeLeeFactor(u, localFromRad);
 
-    const z0 = clamp(0.0002 + 0.00008 * baseSpeedMs * baseSpeedMs, 0.0002, 0.015);
+    // Wave-age Charnock aerodynamic roughness z0 = alpha_C(waveAge) * u_*^2 / g (Smith 1988 / Oost 2002):
+    // Young steep wind-seas have ~2.5x higher drag roughness than mature/old swell!
+    const uStar = Math.max(0.05, 0.042 * baseSpeedMs);
+    const charnockAlpha = clamp(0.011 + 0.022 * smoothstep(1.25, 0.42, this.seaWaveAge) + this.seaSteepness * 0.14, 0.011, 0.042);
+    const z0 = clamp(0.00012 + (charnockAlpha * uStar * uStar) / 9.81, 0.00012, 0.024);
     const zClamped = Math.max(0.35, Math.min(altitudeM, 900));
     const altitudeFactor = clamp(Math.log(zClamped / z0) / Math.log(10.0 / z0), 0.55, 1.85);
 

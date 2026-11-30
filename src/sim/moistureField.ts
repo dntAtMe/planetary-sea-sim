@@ -672,8 +672,11 @@ export class PlanetaryMoistureField {
           if (!isLand) {
             const clampedSst = sstC < EVAP_TEMP_MIN ? EVAP_TEMP_MIN : sstC > EVAP_TEMP_MAX ? EVAP_TEMP_MAX : sstC;
             const evapBase = EVAP_OCEAN_LUT[((clampedSst - EVAP_TEMP_MIN) * EVAP_LUT_SCALE) | 0];
-            evapMmPerHr = evapBase * windFactor * (0.10 + 0.90 * deficit);
-            if (evapMmPerHr > 0.75) evapMmPerHr = 0.75;
+            // Breaking-wave sea-spray enthalpy boost in gales & hurricanes (Andreas/Fairall: U10 > 14 m/s)
+            const sprayExcess = surfWindMs > 14.0 ? (surfWindMs - 14.0) * (1.0 / 14.0) : 0.0;
+            const seaSprayBoost = 1.0 + 0.85 * sprayExcess * Math.sqrt(sprayExcess);
+            evapMmPerHr = evapBase * windFactor * seaSprayBoost * (0.10 + 0.90 * deficit);
+            if (evapMmPerHr > 1.05) evapMmPerHr = 1.05;
           } else {
             const clampedAir = airTempC < EVAP_TEMP_MIN ? EVAP_TEMP_MIN : airTempC > EVAP_TEMP_MAX ? EVAP_TEMP_MAX : airTempC;
             let etT = (airTempC + 4.0) * 0.0625; // smoothstep(-4, 12, airTempC)

@@ -298,6 +298,8 @@ export class PlanetaryTemperatureField {
   public readonly upwellingWidth = 64;
   public readonly upwellingHeight = 32;
   public readonly upwellingGrid: Float32Array;
+  /** Persistent 64x32 Hurricane / Tropical Cyclone mixed-layer Cold-Wake SST cooling grid in °C [0..3.5] */
+  public readonly coldWakeGrid: Float32Array;
 
   /** Live 128x64 RGBA8 Thermal & Fog GPU DataTexture buffer:
    *   R = normalized SST (sstC + 2) / 34
@@ -358,6 +360,7 @@ export class PlanetaryTemperatureField {
 
     const uCount = this.upwellingWidth * this.upwellingHeight;
     this.upwellingGrid = new Float32Array(uCount);
+    this.coldWakeGrid = new Float32Array(uCount);
     this.upwellDirs = new Float32Array(uCount * 3);
     this.upwellSdf = new Float32Array(uCount);
     this.upwellNormE = new Float32Array(uCount);
@@ -598,6 +601,60 @@ export class PlanetaryTemperatureField {
         this.upwellingGrid[i] = cur + (targetDropC - cur) * alpha;
       }
     }
+
+    // 2. Hurricane / Tropical Cyclone Ocean Mixed-Layer Cold Wake (up to -3.5°C trailing warm-core storms!)
+    const wakeDecay = immediate ? 1.0 : Math.exp(-stepDt / 360000.0); // ~4.2 sim-day thermal recovery
+    const wakeGrid = this.coldWakeGrid;
+    for (let i = 0; i < count; i++) {
+      wakeGrid[i] *= wakeDecay;
+    }
+    if (localizedWeather && pressure) {
+      for (let ci = 0; ci < pressure.centers.length; ci++) {
+        const c = pressure.centers[ci];
+        if (c.kind !== 'tropical') continue;
+        const tStr = clamp(Math.abs(c.deltaHpa) / 48.0, 0.35, 1.35) * clamp(c.intensity, 0.35, 1.35);
+        const maxWakeC = clamp(tStr * 2.9, 0.6, 3.5);
+        const rWake = Math.max(0.08, c.radiusRad * 0.72);
+        const cosCut = Math.cos(rWake * 2.2);
+        const rate = immediate ? 0.65 : 1.0 - Math.exp(-stepDt / 18000.0);
+
+        for (let i = 0; i < count; i++) {
+          if (this.upwellIsWater[i] === 0) continue;
+          const cosA =
+            this.upwellDirs[i * 3 + 0] * c.dir.x +
+            this.upwellDirs[i * 3 + 1] * c.dir.y +
+            this.upwellDirs[i * 3 + 2] * c.dir.z;
+          if (cosA < cosCut) continue;
+          const ang = Math.acos(clamp(cosA, -1, 1));
+          const rn = ang / rWake;
+          const targetWake = maxWakeC * Math.exp(-rn * rn);
+          if (targetWake > wakeGrid[i]) {
+            wakeGrid[i] += (targetWake - wakeGrid[i]) * rate;
+          }
+        }
+      }
+    }
+  }
+
+  /** Bilinear lookup of active Tropical Cyclone cold-wake SST cooling (°C, 0..3.5°C) */
+  private sampleColdWakeUV(u: number, v: number): number {
+    const W = this.upwellingWidth;
+    const H = this.upwellingHeight;
+    let uu = u % 1;
+    if (uu < 0) uu += 1;
+    const fx = uu * W - 0.5;
+    const fy = clamp(v, 0, 1) * H - 0.5;
+    const x0 = ((Math.floor(fx) % W) + W) % W;
+    const x1 = (x0 + 1) % W;
+    const y0 = clamp(Math.floor(fy), 0, H - 1);
+    const y1 = clamp(y0 + 1, 0, H - 1);
+    const tx = fx - Math.floor(fx);
+    const ty = clamp(fy - Math.floor(fy), 0, 1);
+
+    const g = this.coldWakeGrid;
+    const a = g[y0 * W + x0] + (g[y0 * W + x1] - g[y0 * W + x0]) * tx;
+    const b = g[y1 * W + x0] + (g[y1 * W + x1] - g[y1 * W + x0]) * tx;
+    return clamp(a + (b - a) * ty, 0, 3.5);
   }
 
   /**
@@ -709,8 +766,9 @@ export class PlanetaryTemperatureField {
     const ambientSst = this.computeAmbientSstC(effLatDeg, balticMask, geo.depth, nhSeason, currentSstAnom);
     const { u, v } = dirToEquirectUV(uVec);
     const upwellingDropC = geo.isLand ? 0 : this.sampleUpwellingUV(u, v, geo.coastSdf);
+    const coldWakeDropC = geo.isLand ? 0 : this.sampleColdWakeUV(u, v);
     const minSst = 0.2 - 2.0 * computePolarSeaIceFactor(effLatDeg, nhSeason);
-    return clamp(ambientSst - upwellingDropC, minSst, 30.8);
+    return clamp(ambientSst - upwellingDropC - coldWakeDropC, minSst, 30.8);
   }
 
   /**
@@ -1194,8 +1252,9 @@ export class PlanetaryTemperatureField {
     const ambientSst = this.computeAmbientSstC(effLatDeg, balticMask, geo.depth, nhSeason, currentSstAnom);
     const { u, v } = dirToEquirectUV(uVec);
     const upwellingDropC = geo.isLand ? 0 : this.sampleUpwellingUV(u, v, geo.coastSdf);
+    const coldWakeDropC = geo.isLand ? 0 : this.sampleColdWakeUV(u, v);
     const minSst = 0.2 - 2.0 * computePolarSeaIceFactor(effLatDeg, nhSeason);
-    const sstC = clamp(ambientSst - upwellingDropC, minSst, 30.8);
+    const sstC = clamp(ambientSst - upwellingDropC - coldWakeDropC, minSst, 30.8);
     const pwatMm = this.moisture ? this.moisture.sampleAtUV(u, v).pwatMm : undefined;
 
     let coldPoolCoolingC = 0;
@@ -1386,8 +1445,9 @@ export class PlanetaryTemperatureField {
         this.texCurrentSstAnom[idx]
       );
       const upwellingDropC = isLand ? 0 : this.sampleUpwellingUV(u, v, sdf);
+      const coldWakeDropC = isLand ? 0 : this.sampleColdWakeUV(u, v);
       const minSst = 0.2 - 2.0 * computePolarSeaIceFactor(effLatDeg, nhSeason);
-      const sstC = clamp(ambientSst - upwellingDropC, minSst, 30.8);
+      const sstC = clamp(ambientSst - upwellingDropC - coldWakeDropC, minSst, 30.8);
 
       const p = idx * 4;
       const cloudCoverage = weatherData ? weatherData[p + 0] / 255.0 : 0.35;

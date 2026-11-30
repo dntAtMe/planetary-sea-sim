@@ -92,9 +92,9 @@ export class BuoyPhysics {
     st.yawVel += (yawErr * 0.35 - st.yawVel * 1.45) * hDt;
     st.yaw += st.yawVel * hDt;
 
-    const targetVx = sC.current3D.x + sC.orbitalVel.x * 0.42 + windAtBuoy.vel3D.x * 0.025;
-    const targetVy = sC.current3D.y + sC.orbitalVel.y * 0.42 + windAtBuoy.vel3D.y * 0.025;
-    const targetVz = sC.current3D.z + sC.orbitalVel.z * 0.42 + windAtBuoy.vel3D.z * 0.025;
+    const targetVx = sC.current3D.x + sC.stokesDrift3D.x + sC.orbitalVel.x * 0.32 + windAtBuoy.vel3D.x * 0.025;
+    const targetVy = sC.current3D.y + sC.stokesDrift3D.y + sC.orbitalVel.y * 0.32 + windAtBuoy.vel3D.y * 0.025;
+    const targetVz = sC.current3D.z + sC.stokesDrift3D.z + sC.orbitalVel.z * 0.32 + windAtBuoy.vel3D.z * 0.025;
 
     const dragK = Math.min(1, hDt * 2.4);
     st.vel3D.x += (targetVx - st.vel3D.x) * dragK;

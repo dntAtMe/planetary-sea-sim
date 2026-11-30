@@ -77,6 +77,10 @@ export interface SurfaceSample {
   currentZ: number;
   /** Total surface current in 3D world tangent space (m/s) */
   current3D: Vec3;
+  /** Wave-induced Stokes drift velocity in 3D world tangent space (m/s) */
+  stokesDrift3D: Vec3;
+  /** Coastal Iribarren surf-similarity parameter xi = tan(beta)/sqrt(H0/L0) (spilling <0.5, plunging 0.5..3.3, surging >3.3) */
+  iribarrenNumber: number;
 }
 
 export interface WaveComponent {
@@ -162,6 +166,10 @@ export interface SeaStateSummary {
   dominantWaveFromDeg: number;
   swellFromDeg: number;
   swellHeightM: number;
+  /** Physical wave age c_p / U10 (~0.4 young steep fetch-limited sea .. 1.2 mature .. >1.5 old swell) */
+  waveAge: number;
+  /** Significant wave steepness Hs / Lp */
+  meanSteepness: number;
   spectrumFreqHz: Float32Array;
   spectrumDensity: Float32Array;
 }

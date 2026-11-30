@@ -111,6 +111,11 @@ export class SeaSimulation {
     this.lightning = new LightningEngine();
     this.seaLevel = new SeaLevelEngine();
     this.ocean = new OceanWaveEngine(this.geography, this.wind, this.swellGrid);
+    this.ocean.attachTidalCurrentProvider((dir) => {
+      const geo = this.geography.sampleDir(dir);
+      const coastN = geo.coastSdf > -200 && geo.coastSdf < 0 ? this.geography.sampleCoastNormalLocal(dir) : undefined;
+      return this.seaLevel.computeTidalCurrentAtDir(dir, this.atmosphere.state, geo, coastN);
+    });
     this.buoy = new BuoyPhysics(this.geography, this.ocean, this.wind);
     this.yacht = new YachtPhysicsEngine(this.geography, this.ocean, this.wind, 'light-racer');
     this.testHull = this.yacht;
@@ -488,6 +493,7 @@ export class SeaSimulation {
       scale
     );
 
+    this.wind.setSeaStateFeedback(this.ocean.summary.waveAge, this.ocean.summary.meanSteepness);
     this.wind.update(
       this.simTimeSec,
       this.config.windSpeedKnots,

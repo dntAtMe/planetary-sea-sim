@@ -79,9 +79,9 @@ export class DriftBuoySystem {
       d.alt += d.radialVel * hDt;
       d.normal = s.normal;
 
-      const tvx = s.current3D.x + s.orbitalVel.x * 0.52 + w.vel3D.x * 0.02;
-      const tvy = s.current3D.y + s.orbitalVel.y * 0.52 + w.vel3D.y * 0.02;
-      const tvz = s.current3D.z + s.orbitalVel.z * 0.52 + w.vel3D.z * 0.02;
+      const tvx = s.current3D.x + s.stokesDrift3D.x + s.orbitalVel.x * 0.38 + w.vel3D.x * 0.02;
+      const tvy = s.current3D.y + s.stokesDrift3D.y + s.orbitalVel.y * 0.38 + w.vel3D.y * 0.02;
+      const tvz = s.current3D.z + s.stokesDrift3D.z + s.orbitalVel.z * 0.38 + w.vel3D.z * 0.02;
       const k = Math.min(1, hDt * 3.5);
       d.vel3D.x += (tvx - d.vel3D.x) * k;
       d.vel3D.y += (tvy - d.vel3D.y) * k;

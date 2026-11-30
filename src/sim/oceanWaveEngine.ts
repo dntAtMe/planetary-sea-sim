@@ -56,6 +56,7 @@ export class OceanWaveEngine {
 
   public readonly impulses: SphericalWaveImpulse[] = [];
   private nextImpulseIdx = 0;
+  private tidalCurrentProvider?: (dir: Vec3) => { vx: number; vz: number };
 
   /**
    * GPU-ready wave buffers (WAVE_COUNT * 4 floats each):
@@ -128,11 +129,18 @@ export class OceanWaveEngine {
       dominantWaveFromDeg: 245,
       swellFromDeg: 225,
       swellHeightM: 0.35,
+      waveAge: 0.85,
+      meanSteepness: 0.031,
       spectrumFreqHz: this.specFreqHz,
       spectrumDensity: this.specDensity,
     };
 
     this.updateComponentsFromEnergies(1.0);
+  }
+
+  /** Attach live astronomical flood/ebb tidal current callback from SeaSimulation/SeaLevelEngine */
+  public attachTidalCurrentProvider(fn: (dir: Vec3) => { vx: number; vz: number }): void {
+    this.tidalCurrentProvider = fn;
   }
 
   /**
@@ -152,7 +160,6 @@ export class OceanWaveEngine {
     for (let b = 0; b < FREQ_BANDS; b++) {
       const wCenter = Math.sqrt(bandEdges[b] * bandEdges[b + 1]);
       const dOmega = bandEdges[b + 1] - bandEdges[b];
-      // Stagger each frequency band's 8 azimuths by golden/harmonic offset so 48 directions cover the circle organically
       const bandAzOffset = (b * 0.37) * (TWO_PI / DIR_SECTORS);
 
       for (let s = 0; s < DIR_SECTORS; s++) {
@@ -200,13 +207,26 @@ export class OceanWaveEngine {
     return normalizeAngleDeg(currentWindFromDeg + 75);
   }
 
-  private jonswapDensity(omega: number, omegaP: number, alpha: number, gamma = 3.3): number {
+  /**
+   * Bouws et al. (1985) TMA Shallow-Water Spectral Attenuation Factor Phi(omega_h):
+   * Smoothly limits wave spectral energy in finite-depth basins & coastal shelves (omega_h = omega * sqrt(d/g)).
+   */
+  private tmaPhi(omega: number, depthM: number): number {
+    const d = Math.max(1.2, depthM);
+    const wh = omega * Math.sqrt(d / G);
+    if (wh >= 2.0) return 1.0;
+    if (wh <= 1.0) return 0.5 * wh * wh;
+    const t = 2.0 - wh;
+    return 1.0 - 0.5 * t * t;
+  }
+
+  private jonswapDensity(omega: number, omegaP: number, alpha: number, gamma = 3.3, depthM = 200): number {
     if (omega <= 0.05) return 0;
     const sigma = omega <= omegaP ? 0.07 : 0.09;
     const r = Math.exp(-Math.pow((omega - omegaP) / (sigma * omegaP), 2) * 0.5);
     const pm =
       ((alpha * G * G) / Math.pow(omega, 5)) * Math.exp(-1.25 * Math.pow(omegaP / omega, 4));
-    return pm * Math.pow(gamma, r);
+    return pm * Math.pow(gamma, r) * this.tmaPhi(omega, depthM);
   }
 
   private solveWavenumber(omega: number, depth: number): number {
@@ -226,8 +246,9 @@ export class OceanWaveEngine {
   }
 
   /**
-   * Compute target 2D directional JONSWAP energy for every fixed (frequency, compass-azimuth) bin,
-   * seamlessly injecting basin-propagated distant storm groundswell from the 64x32 SphericalSwellGrid!
+   * Compute target 2D directional TMA-JONSWAP energy for every fixed (frequency, compass-azimuth) bin,
+   * using frequency-dependent Mitsuyasu/Hasselmann directional spreading s(omega/omegaP) and
+   * injecting 2 dispersive groundswell bands (13.5s forerunner + 8.5s main) from SphericalSwellGrid!
    */
   private computeTargetBinEnergies(
     U10: number,
@@ -235,7 +256,7 @@ export class OceanWaveEngine {
     fetchM: number,
     depthM: number,
     focusDir: Vec3
-  ): { targets: Float64Array; omegaP: number; alpha: number; gamma: number; stormBoost: number } {
+  ): { targets: Float64Array; omegaP: number; alpha: number; gamma: number; stormBoost: number; omegaPS: number; propSwellTotalE: number } {
     const clampedU = Math.max(0.35, U10);
     const clampedFetch = clamp(fetchM, 2500, 280000);
     const fetchNorm = smoothstep(4000, 180000, clampedFetch);
@@ -256,7 +277,7 @@ export class OceanWaveEngine {
     const swellU = Math.max(2.0, clampedU * 0.58);
     const omegaPS = clamp((0.76 * G) / Math.max(swellU, 3.8), 0.54, 1.25);
 
-    // Query real basin-crossing distant groundswell energy from the 64x32 Spherical Swell Grid!
+    // Query 2-band dispersive great-circle distant groundswell from SphericalSwellGrid!
     const propagatedSwell = this.swellGrid ? this.swellGrid.sampleAtDir(focusDir) : null;
     const propDepthFade = smoothstep(2.5, 16.0, depthM);
 
@@ -266,8 +287,16 @@ export class OceanWaveEngine {
       const firstIdx = b * DIR_SECTORS;
       const wLo = this.bins[firstIdx].omegaLo;
       const wHi = this.bins[firstIdx].omegaHi;
+      const wMid = Math.sqrt(wLo * wHi);
       const subD = (wHi - wLo) / 5.0;
-      const spreadExp = b <= 1 ? 3.2 : b <= 3 ? 2.2 : 1.5;
+
+      // Mitsuyasu / Hasselmann frequency-dependent directional spreading:
+      // Narrowest right at spectral peak omegaP, broader at high-frequency wind chop!
+      const ratioP = wMid / Math.max(0.35, omegaP);
+      const mitsuyasuS =
+        ratioP <= 1.0
+          ? clamp(4.8 * Math.pow(ratioP, 2.4), 1.4, 5.2)
+          : clamp(4.8 * Math.pow(ratioP, -1.65), 1.15, 5.2);
 
       let sumW = 0;
       let sumSwellW = 0;
@@ -277,12 +306,12 @@ export class OceanWaveEngine {
       for (let s = 0; s < DIR_SECTORS; s++) {
         const bin = this.bins[firstIdx + s];
         const cosW = Math.cos(bin.azimuthToRad - windToRad);
-        const dW = cosW > 0 ? Math.pow(cosW, spreadExp) : 0.0;
+        const dW = cosW > 0 ? Math.pow(cosW, mitsuyasuS) : 0.0;
         wDirWeights[s] = dW;
         sumW += dW;
 
         const cosS = Math.cos(bin.azimuthToRad - swellToRad);
-        const dS = cosS > 0 ? Math.pow(cosS, 4.0) : 0.0;
+        const dS = cosS > 0 ? Math.pow(cosS, 4.5) : 0.0;
         sDirWeights[s] = dS;
         sumSwellW += dS;
       }
@@ -291,8 +320,8 @@ export class OceanWaveEngine {
       let intSwell = 0;
       for (let q = 0; q < 5; q++) {
         const wq = wLo + (q + 0.5) * subD;
-        intWind += this.jonswapDensity(wq, omegaP, alpha, gamma) * subD;
-        intSwell += this.jonswapDensity(wq, omegaPS, 0.011, 2.2) * subD;
+        intWind += this.jonswapDensity(wq, omegaP, alpha, gamma, depthM) * subD;
+        intSwell += this.jonswapDensity(wq, omegaPS, 0.011, 2.2, depthM) * subD;
       }
       const sWindBand = intWind * energyGain;
       const sSwellBand = intSwell * 0.20 * swellPresence * calmDamp;
@@ -303,28 +332,35 @@ export class OceanWaveEngine {
         const eWind = sumW > 1e-5 ? sWindBand * (wDirWeights[s] / sumW) : 0;
         const eLocalSwell = sumSwellW > 1e-5 ? sSwellBand * (sDirWeights[s] / sumSwellW) : 0;
 
-        // Inject real distant-storm groundswell from 64x32 SwellGrid into the two long-period bands (0 & 1)!
-        // Even on a sunny windless 2kt beach, clean rolling groundswell from a distant cyclone arrives!
+        // Inject 2 dispersive great-circle swell bands directly:
+        // Band 0 (fast 13.5s forerunner) -> wave band 0; Band 1 (main 8.5s swell) -> wave band 1!
         let ePropagated = 0;
         if (propagatedSwell && b <= 1) {
-          const bandShare = b === 0 ? 0.58 : 0.42;
-          // Project grid's 8 compass sectors onto this bin's staggered azimuth cleanly
+          const bandArr = b === 0 ? propagatedSwell.band0Energy : propagatedSwell.band1Energy;
           let sectorE = 0;
           for (let gs = 0; gs < 8; gs++) {
             const gAz = (gs / 8) * TWO_PI;
             const cAlign = Math.cos(bin.azimuthToRad - gAz);
             if (cAlign > 0.72) {
-              sectorE += propagatedSwell.sectorEnergy[gs] * Math.pow(cAlign, 4.0);
+              sectorE += bandArr[gs] * Math.pow(cAlign, 4.0);
             }
           }
-          ePropagated = sectorE * bandShare * 0.34 * propDepthFade;
+          ePropagated = sectorE * 0.44 * propDepthFade * this.tmaPhi(wMid, depthM);
         }
 
         targets[idx] = (eWind + Math.max(eLocalSwell, ePropagated)) * bin.energyJitter;
       }
     }
 
-    return { targets, omegaP, alpha, gamma, stormBoost };
+    return {
+      targets,
+      omegaP,
+      alpha,
+      gamma,
+      stormBoost,
+      omegaPS,
+      propSwellTotalE: propagatedSwell ? propagatedSwell.totalEnergy * propDepthFade : 0,
+    };
   }
 
   public snapToState(dir: Vec3, windSpeedKnots: number, windFromDeg: number): void {
@@ -346,7 +382,7 @@ export class OceanWaveEngine {
     this.effFetchM = fetchM;
     this.effDepthM = Math.max(3.5, geo.depth);
 
-    const { targets, omegaP, alpha, gamma, stormBoost } = this.computeTargetBinEnergies(
+    const { targets, omegaP, alpha, gamma, stormBoost, omegaPS, propSwellTotalE } = this.computeTargetBinEnergies(
       this.effWindMs,
       this.effWindToRad,
       this.effFetchM,
@@ -357,7 +393,7 @@ export class OceanWaveEngine {
       this.binEnergy[i] = targets[i];
     }
 
-    this.updateSpectrumChart(omegaP, alpha, gamma, stormBoost, this.waveScale);
+    this.updateSpectrumChart(omegaP, alpha, gamma, stormBoost, this.waveScale, omegaPS, propSwellTotalE);
     this.updateComponentsFromEnergies(this.waveScale);
     this.packGpuBuffers(this.lastSimTimeSec);
   }
@@ -384,7 +420,6 @@ export class OceanWaveEngine {
     this.focusDir = nextFocus;
 
     if (envDt > 1e-6) {
-      // Sample the true local regional wind (which varies across cyclones, cold fronts & calm highs!)
       const regionalWind = this.windEngine.sampleWindAtDir(nextFocus, 10.0, simTimeSec);
       const synopticFromRad = regionalWind.fromDeg * DEG2RAD;
       const synopticToRad = synopticFromRad + Math.PI;
@@ -398,7 +433,7 @@ export class OceanWaveEngine {
       this.effDepthM += (Math.max(3.5, geo.depth) - this.effDepthM) * envAlpha;
       this.effWindToRad = synopticToRad;
 
-      const { targets, omegaP, alpha, gamma, stormBoost } = this.computeTargetBinEnergies(
+      const { targets, omegaP, alpha, gamma, stormBoost, omegaPS, propSwellTotalE } = this.computeTargetBinEnergies(
         this.effWindMs,
         synopticToRad,
         this.effFetchM,
@@ -406,8 +441,6 @@ export class OceanWaveEngine {
         nextFocus
       );
 
-      // Physical Spectral Directional Energy Relaxation:
-      // Each FIXED-direction bin grows or decays independently -> ZERO circular spinning EVER!
       for (let i = 0; i < WAVE_COUNT; i++) {
         const bin = this.bins[i];
         const curE = this.binEnergy[i];
@@ -421,11 +454,10 @@ export class OceanWaveEngine {
         this.binEnergy[i] = curE + (tgtE - curE) * a;
       }
 
-      this.updateSpectrumChart(omegaP, alpha, gamma, stormBoost, waveScale);
+      this.updateSpectrumChart(omegaP, alpha, gamma, stormBoost, waveScale, omegaPS, propSwellTotalE);
       this.updateComponentsFromEnergies(waveScale);
     }
 
-    // Advance phases strictly by (-omega * phaseDt) + incremental focusDir shift (zero jitter, zero spinning!)
     const focusMoved = Math.hypot(dFocus.x, dFocus.y, dFocus.z) > 1e-8;
     if (phaseDt > 1e-6 || focusMoved) {
       for (let i = 0; i < WAVE_COUNT; i++) {
@@ -444,21 +476,29 @@ export class OceanWaveEngine {
     this.packGpuBuffers(simTimeSec);
   }
 
+  /** Updates bimodal HUD energy density spectrum E(f) including BOTH wind-sea AND propagated groundswell! */
   private updateSpectrumChart(
     omegaP: number,
     alpha: number,
     gamma: number,
     stormBoost: number,
-    waveScale: number
+    waveScale: number,
+    omegaPS = 0.72,
+    propSwellTotalE = 0
   ): void {
     const calmDamp = smoothstep(0.5, 2.8, this.effWindMs);
     const scale2 = waveScale * waveScale * (0.04 + 0.96 * calmDamp) * (0.04 + 0.96 * calmDamp);
+    const swellAmp = clamp(propSwellTotalE * 0.42, 0, 1.2) * waveScale * waveScale;
     for (let b = 0; b < this.specBins; b++) {
       const fHz = 0.04 + (b / (this.specBins - 1)) * 0.61;
       const w = TWO_PI * fHz;
       this.specFreqHz[b] = fHz;
-      const sWind = this.jonswapDensity(w, omegaP, alpha, gamma) * stormBoost * stormBoost;
-      this.specDensity[b] = sWind * TWO_PI * scale2;
+      const sWind = this.jonswapDensity(w, omegaP, alpha, gamma, this.effDepthM) * stormBoost * stormBoost;
+      const sSwell =
+        swellAmp > 0.002
+          ? swellAmp * Math.exp(-Math.pow((w - omegaPS) / 0.16, 2.0)) * 2.2
+          : 0;
+      this.specDensity[b] = (sWind * scale2 + sSwell) * TWO_PI;
     }
   }
 
@@ -480,14 +520,18 @@ export class OceanWaveEngine {
       const comp = this.components[i];
       const E = Math.max(0, this.binEnergy[i]);
 
-      m0Total += E;
-      if (bin.kind === 1) m0Swell += E;
-
-      // Amplitude calibrated so Beaufort 10 storm reaches realistic 6-7.5m Hs while Calm stays < 0.15m
       const amp = Math.sqrt(2.0 * E) * 0.96 * waveScale;
       const k = this.solveWavenumber(bin.omega, depthM);
+      const cp = bin.omega / Math.max(0.004, k);
 
-      // Fixed compass azimuth projected onto local planet tangent frame (NEVER rotates with wind!)
+      // Physical Wave-Age Partitioning (c_p / (U10 * cos(delta_theta)) > 1.2 => Swell, else Wind-Sea!)
+      const cosWindAlign = Math.cos(bin.azimuthToRad - this.effWindToRad);
+      const isSwell = cosWindAlign <= 0.12 || cp > 1.2 * Math.max(1.2, this.effWindMs) * cosWindAlign;
+      const dynKind: 0 | 1 = isSwell ? 1 : 0;
+
+      m0Total += E;
+      if (dynKind === 1) m0Swell += E;
+
       const dE = Math.sin(bin.azimuthToRad);
       const dN = Math.cos(bin.azimuthToRad);
       comp.dir3D = normalize3({
@@ -498,13 +542,13 @@ export class OceanWaveEngine {
       comp.k = k;
       comp.omega = bin.omega;
       comp.amplitude = amp;
-      comp.kind = bin.kind;
+      comp.kind = dynKind;
 
-      const baseQ = (bin.kind === 0 ? 0.68 : 0.44) * shallowSteepBoost;
+      const baseQ = (dynKind === 0 ? 0.68 : 0.44) * shallowSteepBoost;
       comp.steepness = baseQ;
       totalSteepnessSum += k * amp * baseQ;
 
-      if (bin.kind === 0) {
+      if (dynKind === 0) {
         vecWindE += E * dE;
         vecWindN += E * dN;
       } else {
@@ -528,6 +572,10 @@ export class OceanWaveEngine {
     const hsSwell = 4.0 * Math.sqrt(Math.max(0, m0Swell * ampFactor * ampFactor));
     const tp = TWO_PI / Math.max(0.45, peakOmega);
     const kp = this.solveWavenumber(peakOmega, depthM);
+    const lp = TWO_PI / Math.max(0.005, kp);
+    const cpPeak = peakOmega / Math.max(0.005, kp);
+    const waveAge = clamp(cpPeak / Math.max(1.2, this.effWindMs), 0.25, 3.5);
+    const meanSteepness = clamp(hs / Math.max(4.0, lp), 0.0, 0.14);
 
     const domToRad =
       Math.hypot(vecWindE, vecWindN) > 1e-6 ? Math.atan2(vecWindE, vecWindN) : this.effWindToRad;
@@ -537,11 +585,13 @@ export class OceanWaveEngine {
     this.summary = {
       significantWaveHeightM: hs,
       peakPeriodS: tp,
-      peakWavelengthM: TWO_PI / kp,
+      peakWavelengthM: lp,
       fetchNm: this.effFetchM / METERS_PER_NM,
       dominantWaveFromDeg: normalizeAngleDeg(domToRad * RAD2DEG + 180),
       swellFromDeg: normalizeAngleDeg(swellToRad * RAD2DEG + 180),
       swellHeightM: hsSwell,
+      waveAge,
+      meanSteepness,
       spectrumFreqHz: this.specFreqHz,
       spectrumDensity: this.specDensity,
     };
@@ -591,8 +641,16 @@ export class OceanWaveEngine {
     const depthFade = smoothstep(1.0, 12.0, geo.depth);
     const ekmanSpeed = wind.speedMs * 0.026 * depthFade;
 
-    const vx = geo.baseCurrentX + Math.sin(ekmanAngle) * ekmanSpeed;
-    const vz = geo.baseCurrentZ - Math.cos(ekmanAngle) * ekmanSpeed;
+    let vx = geo.baseCurrentX + Math.sin(ekmanAngle) * ekmanSpeed;
+    let vz = geo.baseCurrentZ - Math.cos(ekmanAngle) * ekmanSpeed;
+
+    // Add astronomical M2/S2 flood/ebb tidal streams!
+    if (this.tidalCurrentProvider) {
+      const tideCur = this.tidalCurrentProvider(u);
+      vx += tideCur.vx;
+      vz += tideCur.vz;
+    }
+
     const frame = getTangentFrame(u);
     return {
       vx,
@@ -640,6 +698,10 @@ export class OceanWaveEngine {
     let orbTY = 0;
     let orbTZ = 0;
 
+    let stokesX = 0;
+    let stokesY = 0;
+    let stokesZ = 0;
+
     let slopeX = 0;
     let slopeY = 0;
     let slopeZ = 0;
@@ -655,25 +717,41 @@ export class OceanWaveEngine {
       shoreNZ = frameU.east.z * nE + frameU.south.z * nS;
     }
 
-    // Wave-Current Interaction ("Wind Against Tide"):
-    // Waves opposing a strong coastal outflow or strait current shorten, steepen & tower dramatically!
+    // Wave-Current Interaction ("Wind Against Tide") including Tidal + Outflow + Ekman currents!
     const cur = this.sampleCurrentAtDir(u, simTimeSec);
     const cur3X = cur.vel3D.x;
     const cur3Y = cur.vel3D.y;
     const cur3Z = cur.vel3D.z;
+
+    // Green's Law Shoaling (Ks = sqrt(cg0/cg)) & Miche/McCowan Breaker Depth Envelope
+    const hsRef = Math.max(0.12, this.summary.significantWaveHeightM);
+    const dSafe = Math.max(0.35, depth);
+    const breakerCap = depth < hsRef * 1.6 ? clamp((0.78 * dSafe) / Math.max(hsRef * 0.85, 0.25), 0.12, 1.0) : 1.0;
 
     for (let i = 0; i < WAVE_COUNT; i++) {
       const b = i * 4;
       const dx = this.gpuWaveDataA[b + 0];
       const dy = this.gpuWaveDataA[b + 1];
       const dz = this.gpuWaveDataA[b + 2];
-      const k = this.gpuWaveDataA[b + 3];
+      const kBase = this.gpuWaveDataA[b + 3];
 
       let amp = this.gpuWaveDataB[b + 0] * shoreDamp;
       if (amp < 1e-5) continue;
       let Q = this.gpuWaveDataB[b + 1];
       const focusPhase = this.gpuWaveDataB[b + 2];
       const omega = this.gpuWaveDataB[b + 3];
+
+      // Green's Law Shoaling amplification Ks = sqrt(cg0/cg) before breaking, then Miche/McCowan dissipation
+      const kd = kBase * dSafe;
+      let ks = 1.0;
+      if (kd < 2.8) {
+        const th = Math.tanh(Math.max(0.18, kd));
+        const sinh2 = Math.sinh(Math.min(10.0, 2.0 * Math.max(0.18, kd)));
+        const nFactor = 0.5 * (1.0 + (2.0 * Math.max(0.18, kd)) / Math.max(0.36, sinh2));
+        // cg / cg0 = th * 2 * nFactor; Ks = 1 / sqrt(2 * nFactor * th)
+        ks = clamp(1.0 / Math.sqrt(Math.max(0.45, 2.0 * nFactor * th)), 0.92, 1.34);
+      }
+      amp *= ks * breakerCap;
 
       const dDotU = dx * u.x + dy * u.y + dz * u.z;
       let tx = dx - dDotU * u.x;
@@ -685,9 +763,13 @@ export class OceanWaveEngine {
       ty /= tLen;
       tz /= tLen;
 
-      // Opposing current dot(-waveDir, surfaceCurrent): positive = wind/wave against tide -> steep standing chop!
+      // Doppler Wave-Current Interaction: opposing current contracts wavelength (kEff > kBase) & steepens wave!
+      let k = kBase;
       const oppCurrent = -(tx * cur3X + ty * cur3Y + tz * cur3Z);
       if (Math.abs(oppCurrent) > 0.03) {
+        const cgEst = Math.max(1.8, (0.5 * omega) / Math.max(0.01, kBase));
+        const dopplerRatio = clamp(1.0 + oppCurrent / cgEst, 0.78, 1.42);
+        k = kBase * dopplerRatio;
         amp *= clamp(1.0 + oppCurrent * 0.42, 0.78, 1.48);
         Q *= clamp(1.0 + oppCurrent * 0.65, 0.72, 1.52);
       }
@@ -695,8 +777,7 @@ export class OceanWaveEngine {
       // Prevent steep Gerstner horizontal loops from self-intersecting in shallow shoaling water (matches GPU 1:1)
       Q *= 0.42 + 0.58 * smoothstep(0.6, 6.5, depth);
 
-      // WKB Snell's Law coastal refraction: alongshore wavenumber is conserved while cross-shore
-      // wavenumber grows toward the beach, genuinely bending wave crests parallel to curved shorelines!
+      // WKB Snell's Law coastal refraction
       let refractPhaseShift = 0;
       if (refractBlend > 0.01) {
         const alignShore = tx * shoreNX + ty * shoreNY + tz * shoreNZ;
@@ -728,10 +809,26 @@ export class OceanWaveEngine {
       dispTY -= ty * qa * s;
       dispTZ -= tz * qa * s;
 
+      // Exact Finite-Depth Linear Wave Orbital Velocity: u_h = A*omega*coth(k*d)*cos(theta), u_z = A*omega*sin(theta)
+      const kdEff = Math.max(0.24, k * dSafe);
+      const cothKd = kdEff > 4.0 ? 1.0 : clamp(1.0 / Math.tanh(kdEff), 1.0, 3.2);
+      const orbH = amp * omega * cothKd * c;
       orbUp += amp * omega * s;
-      orbTX += tx * qa * omega * c;
-      orbTY += ty * qa * omega * c;
-      orbTZ += tz * qa * omega * c;
+      orbTX += tx * orbH;
+      orbTY += ty * orbH;
+      orbTZ += tz * orbH;
+
+      // Explicit Surface Stokes Drift: u_S = omega * k * A^2 * cosh(2kd) / (2 sinh^2(kd))
+      // Deep water limit (kd > 3): cosh(2kd)/(2 sinh^2(kd)) -> 1.0
+      let stokesDepthMul = 1.0;
+      if (kdEff < 3.0) {
+        const sh = Math.sinh(kdEff);
+        stokesDepthMul = clamp(Math.cosh(2.0 * kdEff) / Math.max(0.12, 2.0 * sh * sh), 1.0, 3.8);
+      }
+      const stokesMag = omega * k * amp * amp * stokesDepthMul;
+      stokesX += tx * stokesMag;
+      stokesY += ty * stokesMag;
+      stokesZ += tz * stokesMag;
 
       const comp = k * qa * c;
       const trochoidSlope = (k * amp * s) / Math.max(0.42, 1.0 - comp);
@@ -802,7 +899,12 @@ export class OceanWaveEngine {
       }
     }
 
-    // McCowan H/d > 0.78 Shallow-Water Plunging Breaker Criterion (1:1 matched to GPU shader!)
+    // Iribarren Surf-Similarity Number xi = tan(beta) / sqrt(H0 / L0) + McCowan H/d > 0.78 Breaking Criterion!
+    // Spilling (xi < 0.5): gentle foamy crest; Plunging (0.5 <= xi < 3.3): hollow curling tube; Surging (xi >= 3.3): steep cliff wash
+    const beachSlope = geo.coastSdf < 0 ? clamp(depth / Math.max(8.0, -geo.coastSdf), 0.015, 0.35) : 0.04;
+    const steepness0 = clamp(this.summary.significantWaveHeightM / Math.max(8.0, this.summary.peakWavelengthM), 0.005, 0.14);
+    const iribarrenNumber = beachSlope / Math.sqrt(steepness0);
+
     let plungeFoam = 0;
     if (depth > 0.55 && depth < 15.0 && dispH > 0.10) {
       const depthEnv = smoothstep(0.55, 2.5, depth) * (1.0 - smoothstep(8.5, 14.5, depth));
@@ -810,13 +912,15 @@ export class OceanWaveEngine {
       const hOverD = (2.0 * dispH) / Math.max(depth, 0.85);
       const breakRatio = smoothstep(0.68, 1.05, hOverD) * depthEnv * crestEnv;
       if (breakRatio > 0.01) {
-        const curlPush = breakRatio * Math.min(dispH * 0.26, 0.38);
+        // Plunging breakers (xi in 0.5..3.3) curl forward sharply; spilling (xi < 0.5) tumble softly
+        const plungeFactor = smoothstep(0.28, 0.85, iribarrenNumber) * (1.0 - 0.55 * smoothstep(2.8, 4.2, iribarrenNumber));
+        const curlPush = breakRatio * (0.45 + 0.75 * plungeFactor) * Math.min(dispH * 0.26, 0.38);
         dispTX += shoreNX * curlPush;
         dispTY += shoreNY * curlPush;
         dispTZ += shoreNZ * curlPush;
-        slopeX += shoreNX * (breakRatio * 0.34);
-        slopeY += shoreNY * (breakRatio * 0.34);
-        slopeZ += shoreNZ * (breakRatio * 0.34);
+        slopeX += shoreNX * (breakRatio * (0.24 + 0.18 * plungeFactor));
+        slopeY += shoreNY * (breakRatio * (0.24 + 0.18 * plungeFactor));
+        slopeZ += shoreNZ * (breakRatio * (0.24 + 0.18 * plungeFactor));
         compression += breakRatio * 0.42;
         plungeFoam = breakRatio;
       }
@@ -842,6 +946,15 @@ export class OceanWaveEngine {
       z: u.z * orbUp + orbTZ,
     };
 
+    // Cap Stokes drift physically (max ~0.85 m/s in hurricane seas)
+    const stokesLen = Math.hypot(stokesX, stokesY, stokesZ);
+    const stokesCap = stokesLen > 0.85 ? 0.85 / stokesLen : 1.0;
+    const stokesDrift3D: Vec3 = {
+      x: stokesX * stokesCap,
+      y: stokesY * stokesCap,
+      z: stokesZ * stokesCap,
+    };
+
     const jacobian = clamp(1.0 - compression, 0.08, 2.0);
     const foam = clamp(Math.max(smoothstep(0.84, 0.34, jacobian), plungeFoam), 0, 1);
 
@@ -857,6 +970,8 @@ export class OceanWaveEngine {
       currentX: cur.vx,
       currentZ: cur.vz,
       current3D: cur.vel3D,
+      stokesDrift3D,
+      iribarrenNumber,
     };
   }
 }
