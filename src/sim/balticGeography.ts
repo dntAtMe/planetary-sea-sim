@@ -321,7 +321,7 @@ export class BalticGeography {
         const channelW = Math.exp(-Math.pow((latDeg - 50.3) / 1.8, 2) - Math.pow((lonDeg + 1.2) / 4.2, 2));
 
         const deepEnv = smoothstep(14, 90, offshore);
-        const straitEnv = smoothstep(2, 28, offshore);
+        const straitEnv = smoothstep(0.5, 12, offshore);
         let curE = tE * 0.28 * coastEnv + (eqWest + accEast) * deepEnv;
         let curS = tS * 0.28 * coastEnv;
 

@@ -2280,6 +2280,15 @@ export class PlanetaryPressureField {
       const precip = storminess * 0.72;
       const precipPhase: PrecipPhase =
         precip < 0.08 ? 'none' : snowFraction >= 0.72 ? 'snow' : snowFraction >= 0.22 ? 'sleet' : 'rain';
+      let outE = 0;
+      let outS = 0;
+      let downMs = 0;
+      if (this.convectiveCells && this.convectiveCells.hasCellNear(u)) {
+        const conv = this.convectiveCells.evaluateAtDir(u, this.scratchConv);
+        outE = conv.outflowEastMs;
+        outS = conv.outflowSouthMs;
+        downMs = conv.downdraftMs;
+      }
       out.coverage = clamp(globalCloudBias, 0.02, 0.98);
       out.cloudType = clamp(0.42 + storminess * 0.52, 0.15, 0.98);
       out.precip = precip;
@@ -2291,7 +2300,9 @@ export class PlanetaryPressureField {
       out.squallS = 0;
       out.squallIntensity = storminess * 0.65;
       out.gustFrontVeerRad = 0;
-      out.downdraftGustMs = 0;
+      out.downdraftGustMs = downMs;
+      out.downdraftOutflowE = outE;
+      out.downdraftOutflowS = outS;
       out.cape = clamp(smoothstep(14, 28, Math.max(airTempC, sstC)) * storminess * 0.7, 0, 1);
       out.precipPhase = precipPhase;
       out.snowFraction = snowFraction;
@@ -2301,7 +2312,7 @@ export class PlanetaryPressureField {
       out.tropicalEye = 0;
       out.tropicalEyewall = 0;
       out.tropicalBandStrength = 0;
-      out.convectiveCellActive = false;
+      out.convectiveCellActive = downMs > 0.1;
       return out;
     }
 
