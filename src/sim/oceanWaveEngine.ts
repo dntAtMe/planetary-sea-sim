@@ -698,11 +698,16 @@ export class OceanWaveEngine {
         tx = tx * (1 - refractBlend) + shoreNX * refractBlend;
         ty = ty * (1 - refractBlend) + shoreNY * refractBlend;
         tz = tz * (1 - refractBlend) + shoreNZ * refractBlend;
-        const rLen = Math.hypot(tx, ty, tz) + 1e-5;
-        tx /= rLen;
-        ty /= rLen;
-        tz /= rLen;
+        const rLen = Math.hypot(tx, ty, tz);
+        if (rLen > 0.05) {
+          tx /= rLen;
+          ty /= rLen;
+          tz /= rLen;
+        }
       }
+
+      // Prevent steep Gerstner horizontal loops from self-intersecting in shallow shoaling water (matches oceanShader.ts)
+      Q *= 0.42 + 0.58 * smoothstep(0.6, 6.5, depth);
 
       const theta = k * PLANET_RADIUS * (dx * duX + dy * duY + dz * duZ) + focusPhase;
       const s = Math.sin(theta);
@@ -726,24 +731,28 @@ export class OceanWaveEngine {
       compression += k * qa * c;
     }
 
-    // Shoaling Surf Bore & Rhythmic Beach Swash Run-Up (reaches across the waterline up onto the beach face!)
-    if (refractBlend > 0.02 && geo.coastSdf > -125 && geo.coastSdf < 28) {
-      const surfZone = smoothstep(-125, -14, geo.coastSdf) * (1.0 - smoothstep(10, 28, geo.coastSdf));
-      const surfAmp = clamp(0.14 + this.summary.significantWaveHeightM * 0.28, 0.14, 1.15) * surfZone;
-      const kSurf = 0.22;
-      const omegaSurf = Math.sqrt(G * kSurf * Math.tanh(kSurf * Math.max(depth, 0.85)));
-      const surfPhase = kSurf * (-geo.coastSdf) + omegaSurf * simTimeSec;
-      const swashEnv = 0.72 + 0.28 * Math.sin(simTimeSec * 0.31 + u.x * 18.0 + u.z * 18.0);
+    // Shoaling Surf Bore & Rhythmic Beach Swash Run-Up (matches oceanShader.ts constant-omega dispersion -> ZERO phase-folding spikes!)
+    // Real shoaling waves conserve angular frequency omega; spatially varying omega(depth)*simTimeSec causes Nyquist aliasing at late times.
+    if (refractBlend > 0.02 && geo.coastSdf > -110 && geo.coastSdf < 18) {
+      const surfZone = smoothstep(-110, -18, geo.coastSdf) * (1.0 - smoothstep(-2, 16, geo.coastSdf));
+      const shallowCap = 0.22 + 0.78 * smoothstep(0.0, 4.5, depth);
+      const surfAmp = clamp(0.09 + this.summary.significantWaveHeightM * 0.14, 0.08, 0.54) * surfZone * shallowCap;
+      const kSurf = 0.115;
+      const omegaSurf = 1.08;
+      // Time-independent shoaling wavenumber compression (waves smoothly bunch closer near beach without ever folding!)
+      const distFromShore = Math.max(0.0, -geo.coastSdf);
+      const shoalCoord = distFromShore + 2.4 * Math.sqrt(distFromShore + 1.0);
+      const surfPhase = kSurf * shoalCoord + omegaSurf * simTimeSec;
+      const swashEnv = 0.76 + 0.24 * Math.sin(simTimeSec * 0.29 + u.x * 14.0 + u.z * 14.0);
       const sS = Math.sin(surfPhase);
       const cS = Math.cos(surfPhase);
-      // Asymmetric sawtooth swash (sharp advancing bore crest, gentle receding backwash)
-      const boreH = (cS + 0.28 * Math.cos(2.0 * surfPhase - 0.5)) * 0.85;
+      const boreH = (cS + 0.14 * Math.cos(2.0 * surfPhase - 0.45)) * 0.88;
       dispH += surfAmp * boreH * swashEnv;
       orbUp -= surfAmp * omegaSurf * sS * swashEnv;
       slopeX -= shoreNX * kSurf * surfAmp * sS * swashEnv;
       slopeY -= shoreNY * kSurf * surfAmp * sS * swashEnv;
       slopeZ -= shoreNZ * kSurf * surfAmp * sS * swashEnv;
-      compression += kSurf * surfAmp * 0.62 * cS * swashEnv;
+      compression += kSurf * surfAmp * 0.48 * cS * swashEnv;
     }
 
     for (let i = 0; i < MAX_IMPULSES; i++) {

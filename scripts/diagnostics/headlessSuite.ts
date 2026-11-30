@@ -219,11 +219,12 @@ function runWavesScenario(outDir: string): ScenarioSummary {
     dtSec: 0.1,
   });
 
-  // 2) Nearshore shoaling-to-beach transect near Gdańsk/Hel
+  // 2) Nearshore shoaling-to-beach transect near Gdańsk/Hel at t=600s (regression guard against late-time omega(depth)*t phase folding!)
   const gdansk = BALTIC_PRESETS[0];
   sim.teleportToLatLon(gdansk.lat, gdansk.lon);
   const shore = findNearshoreTransect(sim, gdansk.lat, gdansk.lon);
   sim.setFocusDir(shore.startDir);
+  sim.simTimeSec = 600.0;
   for (let i = 0; i < 20; i++) sim.step(0.05);
 
   const nearshore = analyzeWaveHovmoller(sim, {
