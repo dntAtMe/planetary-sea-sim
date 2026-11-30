@@ -299,8 +299,9 @@ export function createTerrainSystem(geoTexture: THREE.DataTexture, _sim: SeaSimu
   });
 
   // Load real public-domain NASA Blue Marble & Black Marble City Lights textures asynchronously
+  const baseUrl = import.meta.env.BASE_URL || './';
   const loader = new THREE.TextureLoader();
-  loader.load('/assets/earth-blue-marble.jpg', (tex) => {
+  loader.load(`${baseUrl}assets/earth-blue-marble.jpg`, (tex) => {
     tex.flipY = false;
     tex.wrapS = THREE.RepeatWrapping;
     tex.wrapT = THREE.ClampToEdgeWrapping;
@@ -310,7 +311,7 @@ export function createTerrainSystem(geoTexture: THREE.DataTexture, _sim: SeaSimu
     material.uniforms.uEarthDayTex.value = tex;
     material.uniforms.uHasEarthTex.value = 1.0;
   });
-  loader.load('/assets/earth-night.jpg', (tex) => {
+  loader.load(`${baseUrl}assets/earth-night.jpg`, (tex) => {
     tex.flipY = false;
     tex.wrapS = THREE.RepeatWrapping;
     tex.wrapT = THREE.ClampToEdgeWrapping;
