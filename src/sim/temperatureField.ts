@@ -345,6 +345,8 @@ export class PlanetaryTemperatureField {
     precipAdd: 0,
     squallAdd: 0,
     downdraftMs: 0,
+    outflowEastMs: 0,
+    outflowSouthMs: 0,
     shelfAdd: 0,
     coldPoolCoolingC: 0,
     lightningPotential: 0,

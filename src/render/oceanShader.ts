@@ -527,8 +527,12 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     vec2 seaCoord = vec2(dot(relPos, uFocusEast), dot(relPos, uFocusNorth));
 
     vec2 advMeters = uFoamOff * 26.0;
+    vec2 wDir2D = normalize(vec2(dot(wDir, uFocusEast), dot(wDir, uFocusNorth)) + vec2(1e-4, 0.0));
+    vec2 wPerp2D = vec2(-wDir2D.y, wDir2D.x);
+    vec2 gustRel = seaCoord - advMeters * 0.72;
+    vec2 gustWindCoord = vec2(dot(gustRel, wDir2D) * 0.011, dot(gustRel, wPerp2D) * 0.020);
     float waveGroupMask = smoothstep(0.24, 0.80, noise3(vec3((seaCoord - advMeters * 0.45) * 0.0075, uTime * 0.015)));
-    float gustPatch = smoothstep(0.26, 0.78, noise3(vec3((seaCoord - advMeters * 0.72) * 0.015, -uTime * 0.022)));
+    float gustPatch = smoothstep(0.26, 0.78, noise3(vec3(gustWindCoord, -uTime * 0.022)));
 
     vec2 macroWarp = vec2(
       noise3(vWorldPos * 0.014 + vec3(3.1, 0.0, -5.2)) - 0.5,

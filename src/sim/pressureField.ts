@@ -209,6 +209,16 @@ export interface LocalWeatherSample {
   gustFrontVeerRad: number;
   /** Sharp convective downdraft outflow gust boost (m/s) */
   downdraftGustMs: number;
+  /** Radially divergent microburst downdraft outflow East component (m/s, active even in 0 kt ambient wind) */
+  downdraftOutflowE: number;
+  /** Radially divergent microburst downdraft outflow South component (m/s, active even in 0 kt ambient wind) */
+  downdraftOutflowS: number;
+  /** 300/500 hPa upper-level thermal-wind jet stream East component (m/s) */
+  upperJetEastMs: number;
+  /** 300/500 hPa upper-level thermal-wind jet stream South component (m/s) */
+  upperJetSouthMs: number;
+  /** Deep-layer vertical wind shear |V_upper - V_surface| (m/s; >15 m/s inhibits tropical cyclones) */
+  verticalShearMs: number;
   /** Convective Available Potential Energy (CAPE) proxy [0..1] — gates lightning & convective storms */
   cape: number;
   /** Surface precipitation phase based on air temperature & sea-effect snow physics */
@@ -291,6 +301,8 @@ interface FrontEvalResult {
   squallIntensity: number;
   gustFrontVeerRad: number;
   downdraftGustMs: number;
+  downdraftOutflowE: number;
+  downdraftOutflowS: number;
   cape: number;
   precipPhase: PrecipPhase;
   snowFraction: number;
@@ -456,8 +468,6 @@ export class PlanetaryPressureField {
   private readonly coarseRowBaseP: Float32Array;
   private readonly coarseRowSinLat: Float32Array;
   private readonly coarseRowCosLat: Float32Array;
-  private readonly coarseRowCoriolisCos: Float32Array;
-  private readonly coarseRowCoriolisSin: Float32Array;
   private readonly coarseRowInv2Dx: Float32Array;
   private readonly coarseRowInv2Dy: Float32Array;
   private readonly coarseRowIyUp: Uint8Array;
@@ -472,6 +482,7 @@ export class PlanetaryPressureField {
   private readonly coarseBaseOut: Float32Array; // [cov, typeNum, typeDen, precip, cape, shelf, calmWindNorm, occByte] per 64x32 cell (stride 8)
   private readonly coarseHasFine: Uint8Array; // 1 if any of the 2x2 fine texels has a tropical or convective splat
   private readonly coarseSynActive: Uint8Array;
+  private readonly coarseLandMask: Float32Array; // 2x2-averaged land mask for land vs ocean synoptic friction
 
   // Full 128x64 high-resolution scratch buffers ONLY for compact Tropical Cyclone Eyes & Convective Cells (<8% of texels)
   private readonly tropBuf: Float32Array; // [covAdd, typeNum, typeDen, precipAdd]
@@ -499,6 +510,8 @@ export class PlanetaryPressureField {
     precipAdd: 0,
     squallAdd: 0,
     downdraftMs: 0,
+    outflowEastMs: 0,
+    outflowSouthMs: 0,
     shelfAdd: 0,
     coldPoolCoolingC: 0,
     lightningPotential: 0,
@@ -516,6 +529,8 @@ export class PlanetaryPressureField {
     squallIntensity: 0,
     gustFrontVeerRad: 0,
     downdraftGustMs: 0,
+    downdraftOutflowE: 0,
+    downdraftOutflowS: 0,
     cape: 0,
     precipPhase: 'none',
     snowFraction: 0,
@@ -576,8 +591,6 @@ export class PlanetaryPressureField {
     this.coarseRowBaseP = new Float32Array(cH);
     this.coarseRowSinLat = new Float32Array(cH);
     this.coarseRowCosLat = new Float32Array(cH);
-    this.coarseRowCoriolisCos = new Float32Array(cH);
-    this.coarseRowCoriolisSin = new Float32Array(cH);
     this.coarseRowInv2Dx = new Float32Array(cH);
     this.coarseRowInv2Dy = new Float32Array(cH);
     this.coarseRowIyUp = new Uint8Array(cH);
@@ -592,6 +605,7 @@ export class PlanetaryPressureField {
     this.coarseBaseOut = new Float32Array(cCount * 8);
     this.coarseHasFine = new Uint8Array(cCount);
     this.coarseSynActive = new Uint8Array(cCount);
+    this.coarseLandMask = new Float32Array(cCount);
 
     this.tropBuf = new Float32Array(count * 4);
     this.tropMeta = new Float32Array(count * 4);
@@ -609,9 +623,6 @@ export class PlanetaryPressureField {
       const absLatRad = Math.abs(lat);
       const cosLat = Math.max(0.18, Math.cos(lat));
       const sinLat = Math.sin(lat);
-      const hemiSign = sinLat >= 0 ? 1 : -1;
-      const coriolisWeight = smoothstep(0.05, 0.34, Math.abs(sinLat));
-      const deflectAngle = 68.0 * DEG2RAD * hemiSign * coriolisWeight;
       const iyUp = Math.max(0, iy - 1);
       const iyDn = Math.min(cH - 1, iy + 1);
       const subH = 6.5 * Math.exp(-Math.pow((absLatRad - 0.50) / 0.28, 2));
@@ -619,8 +630,6 @@ export class PlanetaryPressureField {
       this.coarseRowBaseP[iy] = 1013.0 + subH + subL;
       this.coarseRowSinLat[iy] = sinLat;
       this.coarseRowCosLat[iy] = Math.max(1e-4, Math.cos(lat));
-      this.coarseRowCoriolisCos[iy] = Math.cos(deflectAngle);
-      this.coarseRowCoriolisSin[iy] = Math.sin(deflectAngle);
       this.coarseRowInv2Dx[iy] = 1.0 / (2.0 * cdLonRad * cosLat);
       this.coarseRowInv2Dy[iy] = 1.0 / Math.max(1e-4, (iyDn - iyUp) * cdLatRad);
       this.coarseRowIyUp[iy] = iyUp;
@@ -732,6 +741,22 @@ export class PlanetaryPressureField {
       this.geoPackB[p4 + 1] = this.gridEastZ[idx];
       this.geoPackB[p4 + 2] = this.gridClimDryBase[idx];
       this.geoPackB[p4 + 3] = this.gridElev[idx];
+    }
+
+    // 2x2 average land mask onto 64x32 coarse grid for consistent Land vs Ocean cross-isobar friction
+    for (let cy = 0; cy < cH; cy++) {
+      const fy0 = cy << 1;
+      const fy1 = fy0 + 1;
+      for (let cx = 0; cx < cW; cx++) {
+        const fx0 = cx << 1;
+        const fx1 = fx0 + 1;
+        this.coarseLandMask[cy * cW + cx] =
+          0.25 *
+          (this.gridLandMask[fy0 * W + fx0] +
+            this.gridLandMask[fy0 * W + fx1] +
+            this.gridLandMask[fy1 * W + fx0] +
+            this.gridLandMask[fy1 * W + fx1]);
+      }
     }
 
     // Staggered real-Earth starting synoptic roster:
@@ -1014,11 +1039,14 @@ export class PlanetaryPressureField {
     const h = c.lat >= 0 ? 1 : -1;
     const age = clamp(c.lifecycleAge, 0, 1);
 
-    // Eastward steering along mid-latitude westerlies (~12..18 deg/day)
+    // Eastward steering driven by 300/500 hPa Thermal-Wind Jet Stream (~11..21 deg/day, faster in winter jet!)
+    const jet = this.sampleUpperJetAtDir(c.dir, sunDir);
+    const targetJetDrift = degPerDayToRadPerSec(clamp(9.2 + jet.eastMs * 0.23, 11.0, 21.0));
+    const driftBlend = 1.0 - Math.exp(-subDtSec / (18.0 * 3600));
     const clampedDriftRate = clamp(
-      c.driftLonRate,
-      degPerDayToRadPerSec(11.5),
-      degPerDayToRadPerSec(18.5)
+      c.driftLonRate + (targetJetDrift - c.driftLonRate) * driftBlend,
+      degPerDayToRadPerSec(11.0),
+      degPerDayToRadPerSec(21.0)
     );
     c.driftLonRate = clampedDriftRate;
     c.lon = wrapLon(c.lon + clampedDriftRate * subDtSec * RAD2DEG);
@@ -1118,6 +1146,7 @@ export class PlanetaryPressureField {
    *  - Steers WESTWARD (-4..-7 deg/day) in tropical trade winds (|lat| < 23°), drifts poleward (+1.5..+2.5 deg/day),
    *    and RECURVES EASTWARD (+8..+14 deg/day) once crossing |lat| > 24° into the westerlies!
    *  - Deepens via oceanic heat-engine over open warm ocean (SST > 26.2°C, PWAT > 34mm) up to Cat 4-5 (-66 hPa, 130+ kt).
+   *  - Inhibited & ventilated by high deep-layer vertical wind shear (>14 m/s from upper jet stream).
    *  - Rapidly decays upon landfall or over cold water (SST < 25.5°C, tau ~ 14-22 hours).
    *  - GENUINELY DIES when expired or weakened below -11 hPa.
    */
@@ -1149,7 +1178,7 @@ export class PlanetaryPressureField {
     c.baseLat = c.lat;
     c.dir = latLonToDir(c.lat, c.lon);
 
-    // Sample underlying geography, SST & advected PWAT
+    // Sample underlying geography, SST, advected PWAT & upper-level vertical wind shear
     const geo = this.geography ? this.geography.sampleDir(c.dir) : null;
     const isLand = geo ? geo.isLand : false;
     const coastSdf = geo ? geo.coastSdf : -120;
@@ -1164,29 +1193,33 @@ export class PlanetaryPressureField {
     }
 
     const pwatMm = this.samplePwatMm(c.dir, isLand, coastSdf, sstC);
+    const jet = this.sampleUpperJetAtDir(c.dir, sunDir);
+    const envSurfEast = (1.0 - recurve) * -6.5 + recurve * 6.0;
+    const deepShearMs = Math.hypot(jet.eastMs - envSurfEast, jet.southMs);
+    const shearInhibit = smoothstep(12.5, 25.0, deepShearMs);
     const lateFade = 1.0 - 0.45 * smoothstep(0.76, 1.0, c.lifecycleAge);
 
     let targetDeltaHpa: number;
     let targetIntensity: number;
     let tauSec: number;
 
-    if (!isLand && sstC > 26.2 && pwatMm > 34.0) {
-      // Oceanic Carnot heat engine: peak potential scales with (SST - 26.0°C) & column PWAT!
+    if (!isLand && sstC > 26.2 && pwatMm > 34.0 && shearInhibit < 0.82) {
+      // Oceanic Carnot heat engine: peak potential scales with (SST - 26.0°C) & PWAT, reduced by vertical shear!
       const sstPotential = clamp((sstC - 26.0) / 2.25, 0.12, 1.0);
       const pwatPotential = smoothstep(34.0, 52.0, pwatMm);
-      const heatIndex = clamp(sstPotential * 0.72 + pwatPotential * 0.34, 0, 1);
+      const heatIndex = clamp((sstPotential * 0.72 + pwatPotential * 0.34) * (1.0 - shearInhibit * 0.68), 0, 1);
 
-      targetDeltaHpa = clamp(-(26.0 + 40.0 * heatIndex) * lateFade, -66.0, -14.0);
-      targetIntensity = clamp((0.82 + 0.38 * heatIndex) * lateFade, 0.55, 1.22);
+      targetDeltaHpa = clamp(-(26.0 + 40.0 * heatIndex) * lateFade * (1.0 - shearInhibit * 0.38), -66.0, -12.0);
+      targetIntensity = clamp((0.82 + 0.38 * heatIndex) * lateFade * (1.0 - shearInhibit * 0.30), 0.48, 1.22);
       tauSec = 24.0 * 3600;
-    } else if (isLand || sstC < 25.5 || pwatMm < 26.0) {
-      // Rapid landfall friction + moisture cut-off or cold-water decay (tau ~ 14..22 hours)
+    } else if (isLand || sstC < 25.5 || pwatMm < 26.0 || shearInhibit >= 0.82) {
+      // Rapid landfall friction + moisture cut-off, cold-water decay, or extreme shear ventilation
       targetDeltaHpa = -6.0;
       targetIntensity = 0.35;
       tauSec = isLand ? 15.0 * 3600 : 20.5 * 3600;
     } else {
-      targetDeltaHpa = Math.max(c.deltaHpa, -30.0 * lateFade);
-      targetIntensity = clamp(0.76 * lateFade, 0.45, 0.95);
+      targetDeltaHpa = Math.max(c.deltaHpa, -30.0 * lateFade * (1.0 - shearInhibit * 0.45));
+      targetIntensity = clamp(0.76 * lateFade * (1.0 - shearInhibit * 0.35), 0.45, 0.95);
       tauSec = 30.0 * 3600;
     }
 
@@ -1286,13 +1319,15 @@ export class PlanetaryPressureField {
             ? this.temperature.sampleSstC(dir, this.lastDayOfYear)
             : this.sampleLocalThermal(dir, -1, sunDir, coastSdf, 0, frame.east.x, frame.east.z).sstC;
         const pwatMm = this.samplePwatMm(dir, isLand, coastSdf, sstC);
+        const jet = this.sampleUpperJetAtDir(dir, sunDir);
 
         const oceanBonus = !isLand ? 0.26 + 0.22 * smoothstep(5.0, 19.0, sstC) : 0.06;
         const pwatBonus = smoothstep(12.0, 34.0, pwatMm) * 0.30;
         const winterBonus = Math.max(0, hemiWinter) * 0.16;
+        const jetStreakBonus = smoothstep(18.0, 44.0, jet.speedMs) * 0.20;
         // Real mid-latitude +-7° latitudinal contrast is ~3..8°C (stronger in winter & across ocean currents)
         const gradScore = smoothstep(2.4, 7.8, baroclinicGradC);
-        const score = gradScore * 0.90 + oceanBonus + pwatBonus + winterBonus + this.rng() * 0.08;
+        const score = gradScore * 0.88 + oceanBonus + pwatBonus + winterBonus + jetStreakBonus + this.rng() * 0.08;
 
         if (score > bestScore) {
           bestScore = score;
@@ -1366,7 +1401,13 @@ export class PlanetaryPressureField {
         const pwatMm = this.samplePwatMm(dir, false, -120, sstC);
         if (this.moisture && pwatMm < 36.0) continue;
 
-        const score = (sstC - 26.0) * 1.4 + Math.max(0, pwatMm - 34.0) * 0.05 + this.rng() * 0.12;
+        // Vertical wind shear gate: strong upper-level jet shear (>17 m/s) tears apart nascent tropical waves
+        const jet = this.sampleUpperJetAtDir(dir, sunDir);
+        const genesisShearMs = Math.hypot(jet.eastMs - -6.0, jet.southMs);
+        if (genesisShearMs > 18.0) continue;
+
+        const shearPenalty = smoothstep(10.0, 18.0, genesisShearMs) * 0.85;
+        const score = (sstC - 26.0) * 1.4 + Math.max(0, pwatMm - 34.0) * 0.05 - shearPenalty + this.rng() * 0.12;
         if (score > bestScore) {
           bestScore = score;
           bestLat = lat;
@@ -1414,6 +1455,47 @@ export class PlanetaryPressureField {
       if (dot3(dir, c.dir) > cosMinSep) return true;
     }
     return false;
+  }
+
+  /**
+   * 300/500 hPa Upper-Level Thermal-Wind Jet Stream (m/s) derived from meridional
+   * temperature gradients (du/dz = -(g/fT) dT/dy) + seasonal polar-front shift + Rossby wave meander.
+   * Always westerly (eastward) in mid-latitudes, peaking at 30..60 m/s in winter storm tracks
+   * and weak/easterly in the deep tropics.
+   */
+  public sampleUpperJetAtDir(
+    dir: Vec3,
+    sunDir: Vec3
+  ): { eastMs: number; southMs: number; speedMs: number } {
+    const ll = dirToLatLon(dir);
+    const absLat = Math.abs(ll.lat);
+    const h = ll.lat >= 0 ? 1 : -1;
+    const nhSeason = Math.cos(((this.lastDayOfYear - 188.0) / 365.0) * TWO_PI);
+    const hemiWinter = h > 0 ? -nhSeason : nhSeason; // +1 in local winter, -1 in local summer
+
+    // Polar-front & subtropical jet latitude shifts equatorward in winter (~38°) and poleward in summer (~49°)
+    const jetCenterLat = 44.0 - hemiWinter * 6.0;
+    const jetBand = Math.exp(-Math.pow((absLat - jetCenterLat) / 14.5, 2.0));
+    const tropEasterly = -5.5 * Math.exp(-Math.pow(absLat / 13.0, 2.0));
+
+    // Sample live baroclinic meridional thermal gradient |dT/dy|
+    const frame = getTangentFrame(dir);
+    const baroclinicGradC = this.sampleBaroclinicGradC(ll.lat, ll.lon, sunDir, frame.east.x, frame.east.z);
+    const thermalBoost = clamp(baroclinicGradC / 6.5, 0.35, 1.85);
+
+    // Rossby wavenumber-4 planetary ridge/trough meander propagating slowly eastward
+    const lonRad = ll.lon * DEG2RAD;
+    const rossbyPhase = 4.0 * lonRad - this.synopticClockSec * (TWO_PI / (16.0 * SECONDS_PER_DAY));
+    const jetStreakMod = 1.0 + 0.24 * Math.cos(rossbyPhase);
+
+    const baseJetEast = (24.0 + 13.5 * hemiWinter) * jetBand * (0.55 + 0.45 * thermalBoost) * jetStreakMod;
+    const eastMs = clamp(baseJetEast + tropEasterly, -10.0, 68.0);
+    const southMs = clamp(Math.sin(rossbyPhase) * (7.5 + 4.5 * Math.max(0, hemiWinter)) * jetBand * h, -18.0, 18.0);
+    return {
+      eastMs,
+      southMs,
+      speedMs: Math.hypot(eastMs, southMs),
+    };
   }
 
   private sampleBaroclinicGradC(
@@ -2528,21 +2610,33 @@ export class PlanetaryPressureField {
 
     // 7b. Discrete 35-65 min Convective Thunderstorm Cells
     let convectiveCellActive = false;
+    let downdraftOutflowE = 0.0;
+    let downdraftOutflowS = 0.0;
     const cells = this.convectiveCells;
     if (cells) {
       if (cells.hasCellNear(u)) {
         const conv = cells.evaluateAtDir(u, this.scratchConv);
-        if (conv.cloudAdd > 0.01 || conv.precipAdd > 0.01) {
+        if (
+          conv.cloudAdd > 0.01 ||
+          conv.precipAdd > 0.01 ||
+          conv.downdraftMs > 0.01 ||
+          Math.abs(conv.outflowEastMs) > 0.01 ||
+          Math.abs(conv.outflowSouthMs) > 0.01
+        ) {
           convectiveCellActive = conv.cloudAdd > 0.22 || conv.precipAdd > 0.16;
-          const covDamp = cov > 0 ? (cov * 0.45 < 0.55 ? cov * 0.45 : 0.55) : 0;
-          const cellCov = conv.cloudAdd * (1.0 - covDamp);
-          cov += cellCov;
-          typeNum += cellCov * conv.cloudType;
-          typeDen += cellCov;
-          extraPrecip += conv.precipAdd * (0.55 + 0.45 * moistureFactor) * convBoost;
-          if (conv.squallAdd > squallIntensityMax) squallIntensityMax = conv.squallAdd;
+          if (conv.cloudAdd > 0.01 || conv.precipAdd > 0.01) {
+            const covDamp = cov > 0 ? (cov * 0.45 < 0.55 ? cov * 0.45 : 0.55) : 0;
+            const cellCov = conv.cloudAdd * (1.0 - covDamp);
+            cov += cellCov;
+            typeNum += cellCov * conv.cloudType;
+            typeDen += cellCov;
+            extraPrecip += conv.precipAdd * (0.55 + 0.45 * moistureFactor) * convBoost;
+            if (conv.squallAdd > squallIntensityMax) squallIntensityMax = conv.squallAdd;
+            if (conv.shelfAdd > shelfCloudMax) shelfCloudMax = conv.shelfAdd;
+          }
           downdraftGustMs += conv.downdraftMs;
-          if (conv.shelfAdd > shelfCloudMax) shelfCloudMax = conv.shelfAdd;
+          downdraftOutflowE += conv.outflowEastMs;
+          downdraftOutflowS += conv.outflowSouthMs;
         }
       }
     } else if (cape > 0.56) {
@@ -2631,6 +2725,8 @@ export class PlanetaryPressureField {
     out.squallIntensity = clamp(squallIntensityMax * smoothstep(0.45, 0.78, finalCov) * (1.0 - eyeSuppress), 0, 1);
     out.gustFrontVeerRad = clamp(gustFrontVeerRad, -0.6, 0.6);
     out.downdraftGustMs = clamp(downdraftGustMs * (1.0 - eyeSuppress), 0, 9.5);
+    out.downdraftOutflowE = downdraftOutflowE * (1.0 - eyeSuppress);
+    out.downdraftOutflowS = downdraftOutflowS * (1.0 - eyeSuppress);
     out.cape = cape;
     out.precipPhase = precipPhase;
     out.snowFraction = snowFraction;
@@ -2647,8 +2743,9 @@ export class PlanetaryPressureField {
   /**
    * Computes complete localized atmospheric state at any 3D point on the planet:
    *  - Barometric pressure (hPa)
-   *  - Geostrophic + Coriolis + friction + frontal/eyewall squall wind (m/s)
-   *  - Local Nubis cloud coverage, cloud type, PWAT-gated precip, CAPE, snow/sleet/rain phase,
+   *  - Latitude-true Geostrophic + Cyclostrophic Gradient-Wind + Land/Ocean friction + frontal/eyewall squall wind (m/s)
+   *  - 300/500 hPa Thermal-Wind Jet Stream & deep-layer vertical wind shear
+   *  - Local Nubis cloud coverage, 3-deck WMO genera, PWAT-gated precip, CAPE, snow/sleet/rain phase,
    *    arcus shelf cloud, occluded front strength, orographic lift/Foehn shadow,
    *    tropical eye/band flags & weather regime label!
    */
@@ -2685,18 +2782,6 @@ export class PlanetaryPressureField {
     const pgfE = -(pE1 - pE0) / (2 * eps);
     const pgfS = -(pS1 - pS0) / (2 * eps);
 
-    const sinLat = u.y;
-    const hemiSign = sinLat >= 0 ? 1 : -1;
-    const coriolisWeight = smoothstep(0.05, 0.34, Math.abs(sinLat));
-
-    const deflectAngle = 68.0 * DEG2RAD * hemiSign * coriolisWeight;
-    const ca = Math.cos(deflectAngle);
-    const sa = Math.sin(deflectAngle);
-
-    const windScale = 0.275;
-    let windEastMs = (pgfE * ca - pgfS * sa) * windScale;
-    let windSouthMs = (pgfE * sa + pgfS * ca) * windScale;
-
     const uv = dirToEquirectUV(u);
     let coastSdf = -120;
     let elevation = 0;
@@ -2713,6 +2798,35 @@ export class PlanetaryPressureField {
       }
       gradElevE = this.sampleGridBilinear(this.gridGradElevE, uv.u, uv.v);
       gradElevS = this.sampleGridBilinear(this.gridGradElevS, uv.u, uv.v);
+    }
+
+    // Latitude-true Coriolis (V_g ~ 1 / |sin(phi)|), Cyclostrophic gradient-wind curvature,
+    // and Land vs Ocean surface friction (Sea: 15° cross-isobar / 0.94x; Land: 33° cross-isobar / 0.62x)
+    const sinLat = u.y;
+    const absSinLat = Math.abs(sinLat);
+    const hemiSign = sinLat >= 0 ? 1 : -1;
+    const coriolisWeight = smoothstep(0.05, 0.34, absSinLat);
+    const lm = clamp(effectiveLandMask, 0, 1);
+
+    const deflectDeg = 75.0 - 18.0 * lm; // 75° from PGF over sea (15° inflow), 57° over land (33° inflow)
+    const deflectAngle = deflectDeg * DEG2RAD * hemiSign * coriolisWeight;
+    const ca = Math.cos(deflectAngle);
+    const sa = Math.sin(deflectAngle);
+
+    const coriolisLatScale = clamp(0.7071 / Math.max(absSinLat, 0.28), 0.74, 1.50);
+    const latScale = 1.0 + (coriolisLatScale - 1.0) * coriolisWeight;
+    const frictionSpeed = 0.94 - 0.32 * lm;
+    const baseScale = 0.305 * latScale * frictionSpeed;
+
+    let windEastMs = (pgfE * ca - pgfS * sa) * baseScale;
+    let windSouthMs = (pgfE * sa + pgfS * ca) * baseScale;
+
+    // Cyclostrophic / gradient-wind balance damping in tight high-curvature low-pressure cores
+    const rawGeoMag = Math.hypot(windEastMs, windSouthMs);
+    if (rawGeoMag > 1e-4) {
+      const gradFactor = 1.0 / (1.0 + 0.011 * rawGeoMag);
+      windEastMs *= gradFactor;
+      windSouthMs *= gradFactor;
     }
 
     const front = this.evaluateFrontsAndClouds(
@@ -2758,6 +2872,10 @@ export class PlanetaryPressureField {
       windEastMs *= s;
       windSouthMs *= s;
     }
+
+    // 300/500 hPa Thermal-Wind Jet Stream & deep-layer vertical wind shear
+    const upperJet = this.sampleUpperJetAtDir(u, sunDir);
+    const verticalShearMs = Math.hypot(upperJet.eastMs - windEastMs, upperJet.southMs - windSouthMs);
 
     const inTropicalEye = localizedWeather && front.tropicalEye > 0.55;
 
@@ -2844,6 +2962,11 @@ export class PlanetaryPressureField {
       squallIntensity: front.squallIntensity,
       gustFrontVeerRad: front.gustFrontVeerRad,
       downdraftGustMs: front.downdraftGustMs,
+      downdraftOutflowE: front.downdraftOutflowE,
+      downdraftOutflowS: front.downdraftOutflowS,
+      upperJetEastMs: upperJet.eastMs,
+      upperJetSouthMs: upperJet.southMs,
+      verticalShearMs,
       cape: front.cape,
       precipPhase: front.precipPhase,
       snowFraction: front.snowFraction,
@@ -2960,33 +3083,50 @@ export class PlanetaryPressureField {
       }
     }
 
-    // Geostrophic + cross-isobaric friction wind & magnitude at 64x32 (only 2048 sqrts vs 8192!)
-    const rowCorC = this.coarseRowCoriolisCos;
-    const rowCorS = this.coarseRowCoriolisSin;
+    // Latitude-true Geostrophic + Cyclostrophic Gradient-Wind + Land/Ocean friction at 64x32
     const rowInvDx = this.coarseRowInv2Dx;
     const rowInvDy = this.coarseRowInv2Dy;
     const rowUp = this.coarseRowIyUp;
     const rowDn = this.coarseRowIyDn;
+    const cLand = this.coarseLandMask;
 
     for (let iy = 0; iy < H; iy++) {
-      const ca = rowCorC[iy];
-      const sa = rowCorS[iy];
+      const sinLat = rowSin[iy];
+      const absSinLat = sinLat < 0 ? -sinLat : sinLat;
+      const hemiSign = sinLat >= 0 ? 1.0 : -1.0;
+      const coriolisWeight = smoothstep(0.05, 0.34, absSinLat);
+      const coriolisLatScale = clamp(0.7071 / Math.max(absSinLat, 0.28), 0.74, 1.50);
+      const latScale = 1.0 + (coriolisLatScale - 1.0) * coriolisWeight;
+      const baseRowScale = 0.305 * latScale;
       const inv2Dx = rowInvDx[iy];
       const inv2Dy = rowInvDy[iy];
       const row = iy * W;
       const rUp = rowUp[iy] * W;
       const rDn = rowDn[iy] * W;
       for (let ix = 0; ix < W; ix++) {
+        const idx = row + ix;
         const ixL = (ix - 1) & maskW;
         const ixR = (ix + 1) & maskW;
         const pgfE = -(pGrid[row + ixR] - pGrid[row + ixL]) * inv2Dx;
         const pgfS = -(pGrid[rDn + ix] - pGrid[rUp + ix]) * inv2Dy;
-        const wE = (pgfE * ca - pgfS * sa) * 0.275;
-        const wS = (pgfE * sa + pgfS * ca) * 0.275;
-        const w3 = (row + ix) * 3;
+        const lm = cLand[idx];
+        const deflectAngle = (75.0 - 18.0 * lm) * DEG2RAD * hemiSign * coriolisWeight;
+        const ca = fastCos(deflectAngle);
+        const sa = fastSin(deflectAngle);
+        const sc = baseRowScale * (0.94 - 0.32 * lm);
+        let wE = (pgfE * ca - pgfS * sa) * sc;
+        let wS = (pgfE * sa + pgfS * ca) * sc;
+        let wMag = Math.sqrt(wE * wE + wS * wS);
+        if (wMag > 1e-4) {
+          const gradFactor = 1.0 / (1.0 + 0.011 * wMag);
+          wE *= gradFactor;
+          wS *= gradFactor;
+          wMag *= gradFactor;
+        }
+        const w3 = idx * 3;
         wind[w3] = wE;
         wind[w3 + 1] = wS;
-        wind[w3 + 2] = Math.sqrt(wE * wE + wS * wS);
+        wind[w3 + 2] = wMag;
       }
     }
   }

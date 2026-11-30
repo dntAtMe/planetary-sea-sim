@@ -61,6 +61,10 @@ export interface ConvectiveEvalResult {
   squallAdd: number;
   /** Sharp microburst / downdraft gust boost (m/s) */
   downdraftMs: number;
+  /** Radially divergent microburst downdraft outflow East component (m/s, works even in 0 kt ambient wind) */
+  outflowEastMs: number;
+  /** Radially divergent microburst downdraft outflow South component (m/s, works even in 0 kt ambient wind) */
+  outflowSouthMs: number;
   /** Leading outflow gust-front arcus shelf cloud [0..1] */
   shelfAdd: number;
   /** Surface air cooling from rain-cooled downdraft cold pool (degrees C, 0..5.5°C) */
@@ -125,6 +129,8 @@ function createEmptyEvalResult(): ConvectiveEvalResult {
     precipAdd: 0,
     squallAdd: 0,
     downdraftMs: 0,
+    outflowEastMs: 0,
+    outflowSouthMs: 0,
     shelfAdd: 0,
     coldPoolCoolingC: 0,
     lightningPotential: 0,
@@ -489,6 +495,8 @@ export class ConvectiveCellSystem {
         out.precipAdd = 0;
         out.squallAdd = 0;
         out.downdraftMs = 0;
+        out.outflowEastMs = 0;
+        out.outflowSouthMs = 0;
         out.shelfAdd = 0;
         out.coldPoolCoolingC = 0;
         out.lightningPotential = 0;
@@ -507,9 +515,18 @@ export class ConvectiveCellSystem {
     let precipAdd = 0.0;
     let squallAdd = 0.0;
     let downdraftMs = 0.0;
+    let outflowEastMs = 0.0;
+    let outflowSouthMs = 0.0;
     let shelfAdd = 0.0;
     let coldPoolCoolingC = 0.0;
     let lightningPotential = 0.0;
+    let frameComputed = false;
+    let eastX = 0.0;
+    let eastY = 0.0;
+    let eastZ = 0.0;
+    let southX = 0.0;
+    let southY = 0.0;
+    let southZ = 0.0;
 
     while (mask !== 0) {
       const bit = mask & -mask;
@@ -576,14 +593,43 @@ export class ConvectiveCellSystem {
         if (cellSquall > squallAdd) squallAdd = cellSquall;
       }
 
-      // 6. Microburst / downdraft outflow gust boost (m/s)
+      // 6. Microburst / downdraft radially divergent 360° outflow gust (m/s, works even in 0 kt ambient wind!)
       if (c.downdraftAmp > 0.01) {
-        const downAlong = along - 0.25 * c.radiusRad;
+        const downAlong = along - 0.18 * c.radiusRad;
         const downR2 = (downAlong * downAlong + crossSq) * c.invDownRadSq;
         if (downR2 < 1.0) {
           const t = 1.0 - downR2;
           const cellDowndraft = t * t * c.downdraftAmp;
           if (cellDowndraft > downdraftMs) downdraftMs = cellDowndraft;
+
+          // Tangent vector pointing radially OUTWARD from cell core to evaluation point u:
+          // v_out = normalize((u - d * c.dir) projected onto tangent plane at u) = normalize(d * u - c.dir)
+          const radX = d * ux - bounds[b];
+          const radY = d * uy - bounds[b + 1];
+          const radZ = d * uz - bounds[b + 2];
+          const radLen = Math.sqrt(radX * radX + radY * radY + radZ * radZ);
+          if (radLen > 1e-5) {
+            if (!frameComputed) {
+              const f = getTangentFrame(u);
+              eastX = f.east.x;
+              eastY = f.east.y;
+              eastZ = f.east.z;
+              southX = f.south.x;
+              southY = f.south.y;
+              southZ = f.south.z;
+              frameComputed = true;
+            }
+            const invLen = 1.0 / radLen;
+            const dirOutX = radX * invLen;
+            const dirOutY = radY * invLen;
+            const dirOutZ = radZ * invLen;
+            // Ring profile: calm stagnation at exact center (r -> 0), peak outward surge in microburst ring (r ~ 0.35..0.75 R)
+            const rNorm = Math.sqrt(downR2);
+            const ringAmp = smoothstep(0.03, 0.30, rNorm) * t * (1.0 + 0.35 * t);
+            const outSpeed = ringAmp * c.downdraftAmp * 1.25;
+            outflowEastMs += (dirOutX * eastX + dirOutY * eastY + dirOutZ * eastZ) * outSpeed;
+            outflowSouthMs += (dirOutX * southX + dirOutY * southY + dirOutZ * southZ) * outSpeed;
+          }
         }
       }
 
@@ -606,11 +652,20 @@ export class ConvectiveCellSystem {
       }
     }
 
+    const outMag = Math.hypot(outflowEastMs, outflowSouthMs);
+    if (outMag > 11.5) {
+      const s = 11.5 / outMag;
+      outflowEastMs *= s;
+      outflowSouthMs *= s;
+    }
+
     res.cloudAdd = clamp(1.0 - cloudClear, 0, 1);
     res.cloudType = cloudTypeWeight > 1e-4 ? clamp(cloudTypeSum / cloudTypeWeight, 0.60, 0.96) : 0;
     res.precipAdd = clamp(precipAdd, 0, 1);
     res.squallAdd = clamp(squallAdd, 0, 1);
     res.downdraftMs = clamp(downdraftMs, 0, 6.5);
+    res.outflowEastMs = outflowEastMs;
+    res.outflowSouthMs = outflowSouthMs;
     res.shelfAdd = clamp(shelfAdd, 0, 1);
     res.coldPoolCoolingC = clamp(coldPoolCoolingC, 0, 5.5);
     res.lightningPotential = clamp(lightningPotential, 0, 1);

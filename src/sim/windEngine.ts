@@ -35,14 +35,41 @@ export function classifyBeaufort(knots: number): { force: number; label: string 
   return { force: 12, label: BEAUFORT_LABELS[12] };
 }
 
+function busingerDyerPsiM(zeta: number): number {
+  if (zeta > 0) {
+    // Stable boundary layer (Businger 1971 / Dyer 1974): steeper vertical wind shear
+    return -4.7 * Math.min(zeta, 1.5);
+  }
+  if (zeta < 0) {
+    // Unstable convective boundary layer: flatter well-mixed profile
+    const x = Math.pow(1.0 - 16.0 * Math.max(zeta, -2.0), 0.25);
+    return (
+      2.0 * Math.log(0.5 * (1.0 + x)) +
+      Math.log(0.5 * (1.0 + x * x)) -
+      2.0 * Math.atan(x) +
+      Math.PI * 0.5
+    );
+  }
+  return 0.0;
+}
+
+export interface TopographicWindMod {
+  /** Upwind terrain lee shelter factor [0.24..1.0] (deeper behind tall cliffs than flat dunes) */
+  leeFactor: number;
+  /** Strait Venturi funneling & headland acceleration multiplier [1.0..1.32] */
+  venturiBoost: number;
+  /** Coastal headland deflection & leeward eddy wind shift in radians */
+  topoShiftRad: number;
+}
+
 /**
  * Physically structured Spherical Marine Wind Engine:
- * - Localized Cyclones ('L'), Cold/Warm Fronts, Calm Highs ('H') with Coriolis + friction inflow
- * - Leading Rain-Squall Gust Fronts: sharp downdraft outflow boost + 20-30° wind veer ahead of rain curtains!
- * - Air-Sea Monin-Obukhov Thermal Stability: cold coastal upwelling inversions dampen gusts & decouple wind;
- *   cold-air outbreaks over warm water intensify convective gustiness!
- * - Real Temperature-Driven Coastal Sea-Breeze / Land-Breeze fronts from T_land - T_sst
- * - Logarithmic vertical mast wind shear & topographic island lee shadows.
+ * - Localized Cyclones ('L'), Cold/Warm Fronts, Calm Highs ('H') with latitude-true Coriolis + land/ocean friction
+ * - Leading Rain-Squall Gust Fronts & 360° radially divergent convective microburst outflows (active even in 0 kt!)
+ * - Full Monin-Obukhov Similarity vertical wind profile psi_m(z/L) + Wave-Age Charnock roughness z0
+ * - Ekman directional wind veering/backing with altitude (feeds 3D sail twist aerodynamics!)
+ * - Local-wind-advected gust cells, temperature-driven sea/land breezes, and elevation-aware coastal
+ *   lee shadows, Strait Venturi funneling, and headland/cape acceleration.
  */
 export class WindEngine {
   private geography: BalticGeography;
@@ -132,7 +159,14 @@ export class WindEngine {
     this.currentSynopticFromDeg = normalizeAngleDeg(this.baseFromDeg + this.synopticShiftDeg);
   }
 
-  public computeLeeFactor(dir: Vec3, windFromRad: number): number {
+  /**
+   * Elevation-aware coastal topographic wind modifier:
+   * - Upwind terrain height scales lee shadow depth & reach (cliffs/mountains > flat dunes)
+   * - Bilateral cross-wind land flanks produce Strait Venturi funnel acceleration (+up to 28%)
+   * - Unilateral land flank produces Headland/Cape corner acceleration (+up to 14%) & coastal deflection
+   * - Leeward wake adds subtle terrain-steered eddy shift.
+   */
+  public computeTopographicWindMod(dir: Vec3, windFromRad: number): TopographicWindMod {
     const frame = getTangentFrame(dir);
     const upE = Math.sin(windFromRad);
     const upN = Math.cos(windFromRad);
@@ -140,13 +174,16 @@ export class WindEngine {
     const ty = frame.east.y * upE + frame.north.y * upN;
     const tz = frame.east.z * upE + frame.north.z * upN;
 
+    // 1. Upwind elevation-aware lee shadow probes
     let shelter = 0;
     const probes = [
-      { dist: 38, weight: 0.70 },
-      { dist: 95, weight: 0.46 },
-      { dist: 210, weight: 0.24 },
+      { dist: 38, weight: 0.74 },
+      { dist: 95, weight: 0.50 },
+      { dist: 210, weight: 0.28 },
+      { dist: 360, weight: 0.14 },
     ];
-    for (const p of probes) {
+    for (let i = 0; i < probes.length; i++) {
+      const p = probes[i];
       const ang = p.dist / PLANET_RADIUS;
       const ca = Math.cos(ang);
       const sa = Math.sin(ang);
@@ -155,19 +192,87 @@ export class WindEngine {
         y: dir.y * ca + ty * sa,
         z: dir.z * ca + tz * sa,
       });
-      const sdf = this.geography.sampleDir(samplePos).coastSdf;
-      if (sdf > 0) {
-        shelter = Math.max(shelter, p.weight * smoothstep(0, 65, sdf + 18));
+      const geo = this.geography.sampleDir(samplePos);
+      if (geo.coastSdf > 0) {
+        const elev = Math.max(0, geo.elevation);
+        // Tall cliffs/mountains (elev >= 100m) cast much deeper & longer shadows than low flat coasts!
+        const elevMult = clamp(0.45 + smoothstep(0, 110, elev) * 0.85, 0.45, 1.30);
+        const sVal = p.weight * smoothstep(0, 65, geo.coastSdf + 18) * elevMult;
+        if (sVal > shelter) shelter = sVal;
       }
     }
-    return clamp(1.0 - shelter, 0.28, 1.0);
+    const leeFactor = clamp(1.0 - shelter, 0.24, 1.0);
+
+    // 2. Cross-wind flank probes (port & starboard perpendicular to flow) for Strait Venturi & Headland boost
+    // Right-hand perpendicular vector (+90° from upwind): rE = cos(windFromRad), rN = -sin(windFromRad)
+    const rE = Math.cos(windFromRad);
+    const rN = -Math.sin(windFromRad);
+    const rx = frame.east.x * rE + frame.north.x * rN;
+    const ry = frame.east.y * rE + frame.north.y * rN;
+    const rz = frame.east.z * rE + frame.north.z * rN;
+
+    let stbdLand = 0;
+    let portLand = 0;
+    const flankDists = [55, 130];
+    const flankWeights = [0.70, 0.45];
+    for (let i = 0; i < flankDists.length; i++) {
+      const ang = flankDists[i] / PLANET_RADIUS;
+      const ca = Math.cos(ang);
+      const sa = Math.sin(ang);
+      const w = flankWeights[i];
+
+      const pStbd = normalize3({
+        x: dir.x * ca + rx * sa,
+        y: dir.y * ca + ry * sa,
+        z: dir.z * ca + rz * sa,
+      });
+      const gS = this.geography.sampleDir(pStbd);
+      if (gS.coastSdf > 0) {
+        const hW = 0.58 + 0.42 * smoothstep(0, 90, Math.max(0, gS.elevation));
+        stbdLand = Math.max(stbdLand, w * smoothstep(0, 55, gS.coastSdf + 12) * hW);
+      }
+
+      const pPort = normalize3({
+        x: dir.x * ca - rx * sa,
+        y: dir.y * ca - ry * sa,
+        z: dir.z * ca - rz * sa,
+      });
+      const gP = this.geography.sampleDir(pPort);
+      if (gP.coastSdf > 0) {
+        const hW = 0.58 + 0.42 * smoothstep(0, 90, Math.max(0, gP.elevation));
+        portLand = Math.max(portLand, w * smoothstep(0, 55, gP.coastSdf + 12) * hW);
+      }
+    }
+
+    // Strait Venturi funneling (land on BOTH flanks squeezes & accelerates flow!)
+    const straitSqueeze = Math.min(portLand, stbdLand);
+    // Headland / Cape acceleration (land on ONE flank, open sea on the other)
+    const asymmetry = Math.abs(stbdLand - portLand);
+    const headlandBoost = 0.15 * asymmetry * (1.0 - straitSqueeze);
+    // Only boost over open/coastal water (attenuate boost if deeply sheltered behind an upwind cliff)
+    const openWaterGate = smoothstep(0.35, 0.85, leeFactor);
+    const venturiBoost = clamp(1.0 + (0.30 * straitSqueeze + headlandBoost) * openWaterGate, 1.0, 1.32);
+
+    // Coastal deflection away from unilateral headland + leeward eddy shift behind upwind terrain
+    const flankDiff = stbdLand - portLand;
+    const headlandShift = flankDiff * 0.13 * openWaterGate;
+    const eddyShift = flankDiff * shelter * 0.18;
+    const topoShiftRad = clamp(headlandShift + eddyShift, -0.26, 0.26);
+
+    return { leeFactor, venturiBoost, topoShiftRad };
+  }
+
+  public computeLeeFactor(dir: Vec3, windFromRad: number): number {
+    return this.computeTopographicWindMod(dir, windFromRad).leeFactor;
   }
 
   /**
    * Sample true 3D marine wind at any point on the miniature planet, including:
-   * - Synoptic pressure gradient + Coriolis + cross-isobar friction
-   * - Rain-squall leading downdraft gusts & 20-30° wind veer
-   * - Air-sea Monin-Obukhov thermal stability (cold upwelling inversion vs convective cold air)
+   * - Synoptic pressure gradient + latitude-true Coriolis + land/ocean friction
+   * - Leading rain-squall downdraft gusts, 20-30° wind veer & 360° convective microburst outflow (active at 0 kt!)
+   * - Full Monin-Obukhov Similarity vertical profile psi_m(z/L) + Wave-Age Charnock roughness z0
+   * - Ekman directional wind veering/backing with altitude z
+   * - Local-wind-advected gust cells & elevation-aware lee/Venturi/headland topography
    * - Temperature-driven coastal sea-breeze / land-breeze fronts
    */
   public sampleWindAtDir(dir: Vec3, altitudeM: number, simTimeSec: number): WindSample {
@@ -183,6 +288,8 @@ export class WindEngine {
     let localStorminess = 0;
     let squallVeerRad = 0;
     let downdraftMs = 0;
+    let microburstE = 0;
+    let microburstS = 0;
 
     const pSample = this.pressure.sampleAtDir(
       u,
@@ -206,6 +313,8 @@ export class WindEngine {
 
       squallVeerRad = pSample.gustFrontVeerRad;
       downdraftMs = pSample.downdraftGustMs;
+      microburstE = pSample.downdraftOutflowE;
+      microburstS = pSample.downdraftOutflowS;
       localStorminess =
         clamp((pSpeed - 7.5) / 14.0, 0, 1) * 0.72 +
         pSample.coldFrontStrength * 0.45 +
@@ -214,15 +323,18 @@ export class WindEngine {
       const userMs = Math.max(0, this.baseSpeedKnots * KNOTS_TO_MS * this.synopticSpeedFactor);
       vE = Math.sin(meanToRad) * userMs;
       vS = -Math.cos(meanToRad) * userMs;
+      microburstE = pSample.downdraftOutflowE;
+      microburstS = pSample.downdraftOutflowS;
       localStorminess = clamp((this.baseSpeedKnots - 14) / 28, 0, 1);
     }
 
     // Air-Sea Thermal Stability & Temperature-Driven Sea-Breeze Fronts
     let stabilityWind = 1.0;
     let stabilityGust = 1.0;
+    let airSeaDeltaC = 0.0;
     let thermalBreezeE = 0;
     let thermalBreezeS = 0;
-    if (this.temperature && this.dynamicWeather) {
+    if (this.temperature) {
       const th = this.temperature.sampleAtDir(
         u,
         this.dayOfYear,
@@ -232,32 +344,45 @@ export class WindEngine {
         this.pressure,
         this.localizedWeather
       );
-      stabilityWind = th.stabilityWindFactor;
-      stabilityGust = th.stabilityGustFactor;
-      thermalBreezeE = th.seaBreezeE;
-      thermalBreezeS = th.seaBreezeS;
+      airSeaDeltaC = th.airSeaDeltaC;
+      if (this.dynamicWeather) {
+        stabilityWind = th.stabilityWindFactor;
+        stabilityGust = th.stabilityGustFactor;
+        thermalBreezeE = th.seaBreezeE;
+        thermalBreezeS = th.seaBreezeS;
+      }
     }
 
-    // Apply leading rain-squall downdraft outflow boost along flow direction + 20-30° veer!
+    // 1. Frontal rain-squall along-flow boost (excluding convective cell radial outflow to avoid double-counting)
+    const microburstMag = Math.hypot(microburstE, microburstS);
+    const frontalDowndraft = Math.max(0, downdraftMs - microburstMag * 0.75);
     const preMag = Math.hypot(vE, vS);
-    if (downdraftMs > 0.1 && preMag > 0.2) {
-      const boost = (preMag + downdraftMs) / preMag;
+    if (frontalDowndraft > 0.1 && preMag > 0.2) {
+      const boost = (preMag + frontalDowndraft) / preMag;
       vE *= boost;
       vS *= boost;
     }
 
-    const baseSpeedMs = Math.hypot(vE, vS);
-    const storminess = clamp(localStorminess, 0, 1.15);
+    // 2. Radially divergent 360° convective microburst outflow (works vectorially EVEN in 0 kt ambient wind!)
+    vE += microburstE;
+    vS += microburstS;
 
-    // Advected mesoscale gust fronts, squall cells & turbulent direction shifts
-    // Modulated by Monin-Obukhov thermal stability (calm inversion over cold upwelling vs convective over warm water!)
+    const baseSpeedMs = Math.hypot(vE, vS);
+    const storminess = clamp(localStorminess + clamp(microburstMag * 0.08, 0, 0.45), 0, 1.15);
+
+    // Local-wind-advected mesoscale gust cells & turbulent direction shifts
+    // Advects along the LIVE 3D wind vector (instead of a hardcoded global direction!)
     let gustFactor = 1.0;
     let localShiftRad = squallVeerRad;
     if (baseSpeedMs > 0.25) {
-      const adv = simTimeSec * 0.018 * (0.6 + 0.4 * storminess);
-      const gx = u.x * 8.5 - adv;
-      const gy = u.y * 8.5 + adv * 0.35;
-      const gz = u.z * 8.5 + adv * 0.55;
+      const invSpd = 1.0 / baseSpeedMs;
+      const wDirX = (frame.east.x * vE + frame.south.x * vS) * invSpd;
+      const wDirY = (frame.east.y * vE + frame.south.y * vS) * invSpd;
+      const wDirZ = (frame.east.z * vE + frame.south.z * vS) * invSpd;
+      const adv = simTimeSec * 0.0022 * clamp(baseSpeedMs, 2.0, 26.0);
+      const gx = u.x * 8.5 - wDirX * adv;
+      const gy = u.y * 8.5 - wDirY * adv;
+      const gz = u.z * 8.5 - wDirZ * adv;
 
       const gustNoise = fbm2D(gx + gy * 0.7 + 3.1, gz - gy * 0.6 - 5.2, 3);
       const shiftNoise = fbm2D(gz * 0.85 - 11.4, gx * 0.85 + gy * 0.9 + 7.2, 3);
@@ -274,39 +399,60 @@ export class WindEngine {
       localShiftRad += (shiftNoise * 0.75 + microTurb * 0.35) * maxLocalShiftDeg * DEG2RAD;
     }
 
-    const cS = Math.cos(localShiftRad);
-    const sS = Math.sin(localShiftRad);
-    const rotE = vE * cS - vS * sS;
-    const rotS = vE * sS + vS * cS;
-
-    const localToRad = baseSpeedMs > 1e-4 ? Math.atan2(rotE, -rotS) : meanToRad;
-    const localFromRad = localToRad + Math.PI;
-    const leeFactor = this.computeLeeFactor(u, localFromRad);
-
-    // Wave-age Charnock aerodynamic roughness z0 = alpha_C(waveAge) * u_*^2 / g (Smith 1988 / Oost 2002):
-    // Young steep wind-seas have ~2.5x higher drag roughness than mature/old swell!
-    const uStar = Math.max(0.05, 0.042 * baseSpeedMs);
-    const charnockAlpha = clamp(0.011 + 0.022 * smoothstep(1.25, 0.42, this.seaWaveAge) + this.seaSteepness * 0.14, 0.011, 0.042);
+    // Wave-age Charnock aerodynamic roughness z0 = alpha_C(waveAge) * u_*^2 / g (Smith 1988 / Oost 2002)
+    // + Full Monin-Obukhov Similarity vertical profile psi_m(z/L):
+    //   - Stable inversion (air > sea): steeper mast wind shear (calm on deck, stronger aloft)
+    //   - Unstable convective (air < sea): flatter well-mixed profile from deck to masthead
+    const uStar = Math.max(0.06, 0.042 * baseSpeedMs);
+    const charnockAlpha = clamp(
+      0.011 + 0.022 * smoothstep(1.25, 0.42, this.seaWaveAge) + this.seaSteepness * 0.14,
+      0.011,
+      0.042
+    );
     const z0 = clamp(0.00012 + (charnockAlpha * uStar * uStar) / 9.81, 0.00012, 0.024);
     const zClamped = Math.max(0.35, Math.min(altitudeM, 900));
-    const altitudeFactor = clamp(Math.log(zClamped / z0) / Math.log(10.0 / z0), 0.55, 1.85);
 
-    // Marine Boundary Layer Ekman Veering: wind smoothly veers clockwise with height in NH
-    // (counter-clockwise in SH, zero at equator) by up to ~16.5° between 10m surface & 260m cloud deck.
-    const ekmanFrac = smoothstep(10.0, 260.0, zClamped);
-    let dirE = rotE;
-    let dirS = rotS;
-    if (ekmanFrac > 0.001) {
-      const hemiSign = clamp(u.y * 4.5, -1.0, 1.0);
-      const ekmanRad = hemiSign * ekmanFrac * (16.5 * DEG2RAD);
-      const cE = Math.cos(ekmanRad);
-      const sE = Math.sin(ekmanRad);
-      dirE = rotE * cE - rotS * sE;
-      dirS = rotE * sE + rotS * cE;
-    }
+    const invL = clamp((0.0085 * airSeaDeltaC) / Math.max(uStar * uStar, 0.045), -0.12, 0.12);
+    const psiZ = busingerDyerPsiM(zClamped * invL);
+    const psi10 = busingerDyerPsiM(10.0 * invL);
+    const numLog = Math.max(0.45, Math.log(zClamped / z0) - psiZ);
+    const denLog = Math.max(0.45, Math.log(10.0 / z0) - psi10);
+    const altitudeFactor = clamp(numLog / denLog, 0.45, 2.05);
 
-    vE = dirE * gustFactor * leeFactor * altitudeFactor * stabilityWind;
-    vS = dirS * gustFactor * leeFactor * altitudeFactor * stabilityWind;
+    // Unified Marine Boundary Layer Ekman Directional Veering/Backing with Altitude z:
+    // Wind smoothly veers clockwise with height in NH (CCW in SH, continuous zero at equator,
+    // unchanged at 10m reference height): ~9-12° across 2m..15m sail rig and ~14-18° across 10m..260m cloud deck.
+    const hemiSigned = clamp(u.y * 4.5, -1.0, 1.0);
+    const stabEkman = clamp(
+      1.0 + 0.45 * smoothstep(0.0, 4.5, airSeaDeltaC) - 0.25 * smoothstep(0.0, -4.5, airSeaDeltaC),
+      0.70,
+      1.55
+    );
+    const ekmanVeerRad = clamp(
+      hemiSigned * stabEkman * Math.log(zClamped / 10.0) * (4.8 * DEG2RAD),
+      -0.34,
+      0.34
+    );
+
+    const preShift = localShiftRad + ekmanVeerRad;
+    const cS0 = Math.cos(preShift);
+    const sS0 = Math.sin(preShift);
+    const midE = vE * cS0 - vS * sS0;
+    const midS = vE * sS0 + vS * cS0;
+
+    const localToRad = baseSpeedMs > 1e-4 ? Math.atan2(midE, -midS) : meanToRad;
+    const localFromRad = localToRad + Math.PI;
+    const topo = this.computeTopographicWindMod(u, localFromRad);
+
+    // Apply coastal headland deflection / lee eddy shift
+    const cT = Math.cos(topo.topoShiftRad);
+    const sT = Math.sin(topo.topoShiftRad);
+    const rotE = midE * cT - midS * sT;
+    const rotS = midE * sT + midS * cT;
+
+    const topoSpeedMult = topo.leeFactor * topo.venturiBoost;
+    vE = rotE * gustFactor * topoSpeedMult * altitudeFactor * stabilityWind;
+    vS = rotS * gustFactor * topoSpeedMult * altitudeFactor * stabilityWind;
 
     // Add real Temperature-Driven Coastal Sea-Breeze / Land-Breeze (from T_land - T_sst!)
     if (this.dynamicWeather) {
@@ -336,7 +482,7 @@ export class WindEngine {
       fromDeg,
       toRad,
       gustFactor,
-      leeFactor,
+      leeFactor: clamp(topoSpeedMult, 0.24, 1.32),
       altitudeFactor,
       beaufort: force,
       beaufortLabel: label,
